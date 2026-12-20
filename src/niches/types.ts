@@ -28,8 +28,10 @@ export interface TenantSeedDefinition {
   displayName: string;
   payloadProfile: string;
   referencePrefix: string;
+  defaultLifecycleStage: 'demo';
   defaultRoutingMode: 'sandbox';
-  allowedOrigins: string[];
+  /** Platform demo hostnames (e.g. demo.v3.cardetailing.hwaqar.me). */
+  bootstrapHostnames: string[];
   profile: PayloadProfileDefinition;
 }
 

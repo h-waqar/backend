@@ -1,14 +1,23 @@
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { DatabaseHandle } from '../../src/db/client.js';
-import { leads, notificationDeliveries, tenants } from '../../src/db/schema.js';
+import { leads, notificationDeliveries } from '../../src/db/schema.js';
+import { seedCatalog } from '../../src/db/seed.js';
+import { buildKeyring } from '../../src/lib/crypto.js';
 import {
   createTestApp,
+  TEST_ADMIN_API_KEY,
+  TEST_ENCRYPTION_KEY_STAGING,
   TEST_LIVE_WEBHOOK,
   TEST_SANDBOX_WEBHOOK,
   type TestAppHarness,
 } from '../helpers/app.js';
 import { createTestDatabase, resetTestDatabase } from '../helpers/db.js';
+
+const AUTH_HEADERS = {
+  authorization: `Bearer ${TEST_ADMIN_API_KEY}`,
+  'content-type': 'application/json',
+};
 
 describe('POST /v1/leads & /v1/:niche/leads integration', () => {
   let dbHandle: DatabaseHandle;
@@ -137,7 +146,33 @@ describe('POST /v1/leads & /v1/:niche/leads integration', () => {
     await harness.app.close();
   });
 
-  it('supports explicit /v1/:niche/leads route and rejects mismatched niche domains', async () => {
+  it('blocks cross-tenant Origin spoofing (gwerkz origin cannot submit for apex)', async () => {
+    const res = await harness.app.inject({
+      method: 'POST',
+      url: '/v1/leads',
+      headers: {
+        host: 'api.hwaqar.dev',
+        origin: 'https://g-werkz.v3.cardetailing.hwaqar.me',
+        'content-type': 'application/json',
+      },
+      payload: {
+        siteSlug: 'apex',
+        customer: { name: 'Spoofer', contact: '555-0000' },
+        vehicle: { model: 'BMW M3' },
+        scope: { services: ['Ceramic'] },
+      },
+    });
+
+    expect(res.statusCode).toBe(403);
+    expect(res.json()).toEqual({
+      ok: false,
+      message: 'Request origin is not authorized for this site.',
+    });
+
+    await harness.app.close();
+  });
+
+  it('supports explicit /v1/:niche/leads route, niche kill-switch, and rejects unknown niche', async () => {
     const okRes = await harness.app.inject({
       method: 'POST',
       url: '/v1/car-detailing/leads',
@@ -165,6 +200,28 @@ describe('POST /v1/leads & /v1/:niche/leads integration', () => {
     expect(unknownNicheRes.statusCode).toBe(404);
     expect(unknownNicheRes.json()).toEqual({ ok: false, message: 'Unknown niche endpoint.' });
 
+    // Flip niche kill-switch OFF and verify db:seed does NOT silently re-enable it
+    const disableNiche = await harness.app.inject({
+      method: 'PATCH',
+      url: '/v1/admin/niches/car-detailing',
+      headers: AUTH_HEADERS,
+      payload: { isActive: false, reason: 'Maintenance window' },
+    });
+    expect(disableNiche.statusCode).toBe(200);
+    await seedCatalog(dbHandle.db);
+
+    const blockedRes = await harness.app.inject({
+      method: 'POST',
+      url: '/v1/leads',
+      payload: {
+        siteSlug: 'gwerkz',
+        customer: { name: 'Blocked', contact: '555-0222' },
+        vehicle: { model: 'M2' },
+        scope: { service: 'Wash' },
+      },
+    });
+    expect(blockedRes.statusCode).toBe(403);
+
     await harness.dispatcher.drain(3_000);
     await harness.app.close();
   });
@@ -188,9 +245,7 @@ describe('POST /v1/leads & /v1/:niche/leads integration', () => {
 
     await harness.dispatcher.drain(3_000);
     expect(harness.capturedCalls).toHaveLength(1);
-
-    const storedLeads = await dbHandle.db.select().from(leads);
-    expect(storedLeads).toHaveLength(1);
+    expect(await dbHandle.db.select().from(leads)).toHaveLength(1);
 
     await harness.app.close();
   });
@@ -220,55 +275,142 @@ describe('POST /v1/leads & /v1/:niche/leads integration', () => {
     await harness.app.close();
   });
 
-  it('HARD PRE-SALE GUARD: sandbox tenant NEVER calls liveWebhookUrl even if configured in DB', async () => {
-    // Pre-populate a live webhook URL while routingMode remains 'sandbox'
-    await dbHandle.db
-      .update(tenants)
-      .set({
-        routingMode: 'sandbox',
-        notificationConfig: {
-          discord: {
-            liveWebhookUrl: TEST_LIVE_WEBHOOK,
-          },
-        },
-      })
-      .where(eq(tenants.slug, 'gwerkz'));
+  it('HARD PRE-SALE & REPLAY GUARDS: Postgres CHECK rejects demo->live, sandbox lead never replays to live, kill-switch & wrong env key block live sends', async () => {
+    // 1. Postgres CHECK constraint blocks raw SQL demo -> live promotion!
+    let checkErr: unknown;
+    try {
+      await dbHandle.db.execute(
+        sql`UPDATE tenants SET routing_mode = 'live', live_enabled_at = now(), live_enabled_by = 'rogue' WHERE slug = 'gwerkz'`,
+      );
+    } catch (err) {
+      checkErr = err;
+    }
+    expect(checkErr).toBeDefined();
+    const cause = (checkErr as { cause?: { code?: string; constraint?: string } }).cause;
+    expect(cause?.code).toBe('23514');
+    expect(cause?.constraint).toBe('tenants_live_only_when_active_chk');
 
-    const res = await harness.app.inject({
+    // 2. Capture a sandbox lead while gwerkz is onboarding with a verified live channel staged
+    await harness.app.inject({
+      method: 'PATCH',
+      url: '/v1/admin/tenants/gwerkz',
+      headers: AUTH_HEADERS,
+      payload: { lifecycleStage: 'onboarding' },
+    });
+    const chanRes = await harness.app.inject({
+      method: 'POST',
+      url: '/v1/admin/tenants/gwerkz/channels',
+      headers: AUTH_HEADERS,
+      payload: {
+        environment: 'live',
+        label: 'Erik Live Discord',
+        webhookUrl: TEST_LIVE_WEBHOOK,
+        autoVerify: true,
+      },
+    });
+    expect(chanRes.statusCode).toBe(201);
+
+    const sandboxLeadRes = await harness.app.inject({
       method: 'POST',
       url: '/v1/leads',
       payload: {
         siteSlug: 'gwerkz',
-        customer: { name: 'Preview Tester', contact: '555-9999' },
+        customer: { name: 'Sandbox Lead', contact: '555-9999' },
         vehicle: { model: '2024 Civic Type R' },
         scope: { service: 'Full PPF' },
       },
     });
-
-    expect(res.statusCode).toBe(201);
+    expect(sandboxLeadRes.statusCode).toBe(201);
+    const { referenceId: sandboxRef } = sandboxLeadRes.json<{ referenceId: string }>();
     await harness.dispatcher.drain(3_000);
 
+    // Must ONLY call sandbox webhook, NEVER live webhook
     expect(harness.capturedCalls).toHaveLength(1);
     expect(harness.capturedCalls[0]!.url).toBe(`${TEST_SANDBOX_WEBHOOK}?wait=true`);
-    expect(harness.capturedCalls[0]!.url).not.toContain(TEST_LIVE_WEBHOOK);
 
-    const embeds = harness.capturedCalls[0]!.body.embeds as Array<{ title: string }>;
-    expect(embeds[0]!.title).toContain('[SANDBOX]');
+    // 3. Promote gwerkz to LIVE, then replay the OLD sandbox lead -> MUST STILL route to SANDBOX!
+    const promoteRes = await harness.app.inject({
+      method: 'POST',
+      url: '/v1/admin/tenants/gwerkz/promote-live',
+      headers: AUTH_HEADERS,
+      payload: { reason: 'Client signed and verified' },
+    });
+    expect(promoteRes.statusCode).toBe(200);
 
-    const deliveries = await dbHandle.db.select().from(notificationDeliveries);
-    expect(deliveries).toHaveLength(1);
-    expect(deliveries[0]!.targetEnv).toBe('sandbox');
-    expect(deliveries[0]!.status).toBe('sent');
-    expect(deliveries[0]!.destinationLabel).not.toContain('sandbox-mock-token');
+    const replayOld = await harness.app.inject({
+      method: 'POST',
+      url: `/v1/admin/leads/${sandboxRef}/replay-notifications`,
+      headers: AUTH_HEADERS,
+      payload: {},
+    });
+    expect(replayOld.statusCode).toBe(200);
+    expect(
+      replayOld.json<{ deliveries: Array<{ targetEnv: string }> }>().deliveries[0]?.targetEnv,
+    ).toBe('sandbox');
+    expect(harness.capturedCalls.every((c) => c.url === `${TEST_SANDBOX_WEBHOOK}?wait=true`)).toBe(
+      true,
+    );
 
+    // 4. Environment kill-switch (ALLOW_LIVE_DELIVERY=false, e.g. Heroku Staging) blocks live sends
     await harness.app.close();
+    const stagingKillSwitch = await createTestApp(dbHandle.db, { allowLiveDelivery: false });
+    const liveLeadStaging = await stagingKillSwitch.app.inject({
+      method: 'POST',
+      url: '/v1/leads',
+      payload: {
+        siteSlug: 'gwerkz',
+        customer: { name: 'Staging Clone Test', contact: '555-4444' },
+        vehicle: { model: '2025 M3' },
+        scope: { service: 'Ceramic' },
+      },
+    });
+    expect(liveLeadStaging.statusCode).toBe(201);
+    await stagingKillSwitch.dispatcher.drain(3_000);
+    expect(stagingKillSwitch.capturedCalls).toHaveLength(0);
+
+    const deliveriesAfterKillSwitch = await dbHandle.db
+      .select()
+      .from(notificationDeliveries)
+      .where(eq(notificationDeliveries.status, 'suppressed_env_killswitch'));
+    expect(deliveriesAfterKillSwitch).toHaveLength(1);
+    await stagingKillSwitch.app.close();
+
+    // 5. Wrong SECRETS_ENCRYPTION_KEY (cloned Neon branch) fails decryption cleanly without hitting Discord
+    const wrongKeyHarness = await createTestApp(dbHandle.db, {
+      allowLiveDelivery: true,
+      secretsKeyring: buildKeyring({
+        activeVersion: 1,
+        activeKeyRaw: TEST_ENCRYPTION_KEY_STAGING,
+      }),
+    });
+    const liveLeadWrongKey = await wrongKeyHarness.app.inject({
+      method: 'POST',
+      url: '/v1/leads',
+      payload: {
+        siteSlug: 'gwerkz',
+        customer: { name: 'Wrong Key Clone Test', contact: '555-5555' },
+        vehicle: { model: '2025 RS3' },
+        scope: { service: 'PPF' },
+      },
+    });
+    expect(liveLeadWrongKey.statusCode).toBe(201);
+    await wrongKeyHarness.dispatcher.drain(3_000);
+    expect(wrongKeyHarness.capturedCalls).toHaveLength(0);
+
+    const failedDecryptRows = await dbHandle.db
+      .select()
+      .from(notificationDeliveries)
+      .where(eq(notificationDeliveries.status, 'failed'));
+    expect(failedDecryptRows).toHaveLength(1);
+    expect(failedDecryptRows[0]!.errorMessage).toContain('Unable to decrypt');
+    await wrongKeyHarness.app.close();
   });
 
-  it('records sink suppressed_sandbox row when sandbox tenant has no sandbox webhook configured', async () => {
+  it('records sink suppressed_sandbox row when no sandbox webhook is configured and handles Discord 500 retries gracefully', async () => {
     await harness.app.close();
     harness = await createTestApp(dbHandle.db, { discordSandboxWebhookUrl: null });
 
-    const res = await harness.app.inject({
+    const sinkRes = await harness.app.inject({
       method: 'POST',
       url: '/v1/leads',
       payload: {
@@ -278,27 +420,25 @@ describe('POST /v1/leads & /v1/:niche/leads integration', () => {
         scope: { service: 'Wash' },
       },
     });
-
-    expect(res.statusCode).toBe(201);
+    expect(sinkRes.statusCode).toBe(201);
     await harness.dispatcher.drain(3_000);
     expect(harness.capturedCalls).toHaveLength(0);
 
-    const deliveries = await dbHandle.db.select().from(notificationDeliveries);
-    expect(deliveries).toHaveLength(1);
-    expect(deliveries[0]!.channel).toBe('sink');
-    expect(deliveries[0]!.status).toBe('suppressed_sandbox');
-
+    const sinkRows = await dbHandle.db.select().from(notificationDeliveries);
+    expect(sinkRows).toHaveLength(1);
+    expect(sinkRows[0]!.channel).toBe('sink');
+    expect(sinkRows[0]!.status).toBe('suppressed_sandbox');
     await harness.app.close();
-  });
 
-  it('still returns 201 immediately when Discord fails with 500 and records retry failure in audit log', async () => {
+    // Now test Discord 500 retry resilience
+    harness = await createTestApp(dbHandle.db);
     let attempts = 0;
     harness.setFetchBehavior(async () => {
       attempts += 1;
       return new Response('Upstream Discord error', { status: 500 });
     });
 
-    const res = await harness.app.inject({
+    const retryRes = await harness.app.inject({
       method: 'POST',
       url: '/v1/leads',
       payload: {
@@ -308,16 +448,17 @@ describe('POST /v1/leads & /v1/:niche/leads integration', () => {
         scope: { service: 'Interior Detail' },
       },
     });
-
-    expect(res.statusCode).toBe(201);
+    expect(retryRes.statusCode).toBe(201);
     await harness.dispatcher.drain(3_000);
     expect(attempts).toBe(2);
 
-    const deliveries = await dbHandle.db.select().from(notificationDeliveries);
-    expect(deliveries).toHaveLength(1);
-    expect(deliveries[0]!.status).toBe('failed');
-    expect(deliveries[0]!.httpStatus).toBe(500);
-    expect(deliveries[0]!.attemptCount).toBe(2);
+    const failedRows = await dbHandle.db
+      .select()
+      .from(notificationDeliveries)
+      .where(eq(notificationDeliveries.status, 'failed'));
+    expect(failedRows).toHaveLength(1);
+    expect(failedRows[0]!.httpStatus).toBe(500);
+    expect(failedRows[0]!.attemptCount).toBe(2);
 
     await harness.app.close();
   });

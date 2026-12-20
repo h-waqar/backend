@@ -41,26 +41,50 @@ export async function buildApp(options: BuildAppOptions): Promise<AppContext> {
 
   if (env.usedDevSecretFallback && env.nodeEnv === 'development') {
     app.log.warn(
-      'Using development fallback for ADMIN_API_KEY and/or IP_HASH_SALT. Set real secrets in .env.local or Heroku Config Vars.',
+      'Using development fallback secrets (ADMIN_API_KEY / IP_HASH_SALT / SECRETS_ENCRYPTION_KEY). Set real per-environment secrets in Heroku Config Vars.',
     );
   }
 
-  const originCache = new OriginAllowlistCache(
+  const originCache = new OriginAllowlistCache({
     db,
-    env.extraAllowedOrigins,
-    options.corsCacheTtlMs ?? 30_000,
-  );
+    extraPublicOrigins: env.extraAllowedOrigins,
+    adminAllowedOrigins: env.adminAllowedOrigins,
+    allowHttpOrigins: env.nodeEnv !== 'production',
+    ttlMs: options.corsCacheTtlMs ?? 30_000,
+  });
 
   await app.register(helmet, {
     contentSecurityPolicy: false,
     crossOriginResourcePolicy: { policy: 'cross-origin' },
   });
 
+  // Route-split CORS:
+  // - /v1/admin/* allows ONLY explicit first-party ADMIN_ALLOWED_ORIGINS (never client origins)
+  // - Public endpoints allow verified tenant_domains origins (+ non-prod localhost), credentials: false
   await app.register(cors, {
-    origin: async (origin: string | undefined) => originCache.isOriginAllowed(origin),
-    methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Accept', 'Authorization'],
-    maxAge: 600,
+    delegator: (req, callback) => {
+      const url = req.url ?? '';
+      if (url.startsWith('/v1/admin')) {
+        callback(null, {
+          origin: (origin: string | undefined, cb: (err: Error | null, allow: boolean) => void) => {
+            cb(null, originCache.isAdminOriginAllowed(origin));
+          },
+          methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+          allowedHeaders: ['Content-Type', 'Accept', 'Authorization'],
+          credentials: true,
+          maxAge: 600,
+        });
+        return;
+      }
+
+      callback(null, {
+        origin: async (origin: string | undefined) => originCache.isPublicLeadOriginAllowed(origin),
+        methods: ['GET', 'POST', 'OPTIONS'],
+        allowedHeaders: ['Content-Type', 'Accept'],
+        credentials: false,
+        maxAge: 600,
+      });
+    },
   });
 
   await app.register(rateLimit, {
@@ -75,20 +99,16 @@ export async function buildApp(options: BuildAppOptions): Promise<AppContext> {
   });
 
   // Allow empty body with Content-Type: application/json (common on DELETE &
-  // parameterless POST replay endpoints) while strictly rejecting malformed JSON.
-  app.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body, done) => {
+  // parameterless POST replay endpoints) while delegating non-empty JSON to
+  // Fastify's secure parser (prototype-pollution protected).
+  const defaultJsonParser = app.getDefaultJsonParser('error', 'error');
+  app.addContentTypeParser('application/json', { parseAs: 'string' }, (req, body, done) => {
     const raw = typeof body === 'string' ? body : body.toString('utf8');
     if (raw.trim().length === 0) {
       done(null, undefined);
       return;
     }
-    try {
-      done(null, JSON.parse(raw));
-    } catch {
-      const err = new Error('Invalid JSON request body.') as FastifyError;
-      err.statusCode = 400;
-      done(err, undefined);
-    }
+    defaultJsonParser(req, raw, done);
   });
 
   // Global error handler guarantees `{ ok: false, message }` on every 4xx/5xx
@@ -151,6 +171,8 @@ export async function buildApp(options: BuildAppOptions): Promise<AppContext> {
   const dispatcher = new NotificationDispatcher({
     db,
     logger: app.log,
+    secretsKeyring: env.secretsKeyring,
+    allowLiveDelivery: env.allowLiveDelivery,
     defaultSandboxWebhookUrl: env.discordSandboxWebhookUrl,
     internalAuditWebhookUrl: env.discordInternalAuditWebhookUrl,
     fetchImpl: options.fetchImpl,
@@ -158,7 +180,7 @@ export async function buildApp(options: BuildAppOptions): Promise<AppContext> {
     retryDelayMs: options.notificationRetryDelayMs,
   });
 
-  const ingestion = new LeadIngestionService(db, dispatcher, app.log, env.ipHashSalt);
+  const ingestion = new LeadIngestionService(db, dispatcher, originCache, app.log, env.ipHashSalt);
 
   registerHealthRoutes(app, db);
   registerLeadRoutes(app, { ingestion, env });

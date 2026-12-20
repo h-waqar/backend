@@ -1,7 +1,8 @@
 import { and, eq } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
 import type { AppDatabase } from '../db/client.js';
-import { leads, tenants } from '../db/schema.js';
+import { leads, niches, tenants } from '../db/schema.js';
+import type { OriginAllowlistCache } from '../lib/cors.js';
 import { computeIdempotencyKey, generateReferenceId, hashClientIp } from '../lib/reference-id.js';
 import { getNiche, getNicheByHost, resolvePayloadProfileForTenant } from '../niches/registry.js';
 import type { NotificationDispatcher } from './notification-dispatcher.js';
@@ -10,6 +11,7 @@ export interface IngestLeadInput {
   rawBody: unknown;
   explicitNiche?: string;
   hostHeader?: string;
+  originHeader?: string;
   clientIp?: string;
   userAgent?: string;
   now?: Date;
@@ -53,6 +55,7 @@ export class LeadIngestionService {
   constructor(
     private readonly db: AppDatabase,
     private readonly dispatcher: NotificationDispatcher,
+    private readonly originCache: OriginAllowlistCache,
     private readonly logger: FastifyBaseLogger,
     private readonly ipHashSalt: string,
   ) {}
@@ -98,25 +101,26 @@ export class LeadIngestionService {
       };
     }
 
-    const [tenant] = await this.db
+    // Load only non-secret tenant & niche state on the public ingestion path
+    const [row] = await this.db
       .select({
         id: tenants.id,
         slug: tenants.slug,
-        niche: tenants.niche,
+        nicheSlug: tenants.nicheSlug,
         displayName: tenants.displayName,
         payloadProfile: tenants.payloadProfile,
         referencePrefix: tenants.referencePrefix,
+        lifecycleStage: tenants.lifecycleStage,
         routingMode: tenants.routingMode,
-        allowedOrigins: tenants.allowedOrigins,
-        notificationConfig: tenants.notificationConfig,
-        createdAt: tenants.createdAt,
-        updatedAt: tenants.updatedAt,
+        enabledModules: tenants.enabledModules,
+        nicheIsActive: niches.isActive,
       })
       .from(tenants)
+      .innerJoin(niches, eq(niches.slug, tenants.nicheSlug))
       .where(eq(tenants.slug, rawSlug))
       .limit(1);
 
-    if (!tenant) {
+    if (!row) {
       return {
         ok: false,
         statusCode: 404,
@@ -125,7 +129,7 @@ export class LeadIngestionService {
     }
 
     const requiredNiche = explicitNicheSlug ?? hostNiche?.slug;
-    if (requiredNiche && tenant.niche !== requiredNiche) {
+    if (requiredNiche && row.nicheSlug !== requiredNiche) {
       return {
         ok: false,
         statusCode: 400,
@@ -133,12 +137,31 @@ export class LeadIngestionService {
       };
     }
 
-    if (tenant.routingMode === 'disabled') {
+    if (
+      !row.nicheIsActive ||
+      row.routingMode === 'disabled' ||
+      row.lifecycleStage === 'archived' ||
+      !row.enabledModules.includes('leads')
+    ) {
       return {
         ok: false,
         statusCode: 403,
         message:
           'This quote request form is temporarily unavailable. Please contact the shop directly.',
+      };
+    }
+
+    // Bind browser Origin header to the exact resolved tenant so one client's
+    // site cannot impersonate another tenant's siteSlug.
+    const originAuthorized = await this.originCache.isOriginAuthorizedForTenant(
+      input.originHeader,
+      row.id,
+    );
+    if (!originAuthorized) {
+      return {
+        ok: false,
+        statusCode: 403,
+        message: 'Request origin is not authorized for this site.',
       };
     }
 
@@ -149,22 +172,22 @@ export class LeadIngestionService {
     const rawHoneypot = bodyRecord.honeypot;
     if (typeof rawHoneypot === 'string' && rawHoneypot.trim().length > 0) {
       this.logger.info(
-        { siteSlug: tenant.slug, niche: tenant.niche, clientIpHash },
+        { siteSlug: row.slug, nicheSlug: row.nicheSlug, clientIpHash },
         'lead.honeypot_dropped',
       );
       return {
         ok: true,
         statusCode: 200,
-        referenceId: generateReferenceId(tenant.referencePrefix, now),
+        referenceId: generateReferenceId(row.referencePrefix, now),
         deduplicated: false,
         honeypotDropped: true,
       };
     }
 
-    const profile = resolvePayloadProfileForTenant(tenant.niche, tenant.payloadProfile);
+    const profile = resolvePayloadProfileForTenant(row.nicheSlug, row.payloadProfile);
     if (!profile) {
       this.logger.error(
-        { siteSlug: tenant.slug, payloadProfile: tenant.payloadProfile },
+        { siteSlug: row.slug, payloadProfile: row.payloadProfile },
         'No payload validation profile registered for tenant',
       );
       return {
@@ -185,7 +208,7 @@ export class LeadIngestionService {
 
     const leadData = parsed.data;
     const idempotencyKey = computeIdempotencyKey({
-      siteSlug: tenant.slug,
+      siteSlug: row.slug,
       customerName: leadData.customer.name,
       customerContact: leadData.customer.contact,
       details: leadData.details,
@@ -197,17 +220,17 @@ export class LeadIngestionService {
 
     const maxRefAttempts = 3;
     for (let attempt = 1; attempt <= maxRefAttempts; attempt += 1) {
-      const referenceId = generateReferenceId(tenant.referencePrefix, now);
+      const referenceId = generateReferenceId(row.referencePrefix, now);
       try {
         const [inserted] = await this.db
           .insert(leads)
           .values({
-            tenantId: tenant.id,
-            niche: tenant.niche,
-            siteSlug: tenant.slug,
+            tenantId: row.id,
+            nicheSlug: row.nicheSlug,
+            siteSlug: row.slug,
             referenceId,
             status: 'new',
-            routingModeAtCapture: tenant.routingMode,
+            routingModeAtCapture: row.routingMode,
             customerName: leadData.customer.name,
             customerContact: leadData.customer.contact,
             customerEmail: leadData.customer.email,
@@ -223,15 +246,15 @@ export class LeadIngestionService {
           .returning();
 
         // Dispatch asynchronously after Postgres commit so user never waits on Discord
-        this.dispatcher.enqueue(inserted!, tenant);
+        this.dispatcher.enqueue(inserted!);
 
         this.logger.info(
           {
             leadId: inserted!.id,
             referenceId: inserted!.referenceId,
-            siteSlug: tenant.slug,
-            niche: tenant.niche,
-            routingMode: tenant.routingMode,
+            siteSlug: row.slug,
+            nicheSlug: row.nicheSlug,
+            routingMode: row.routingMode,
           },
           'lead.captured',
         );
@@ -250,15 +273,15 @@ export class LeadIngestionService {
           const [existing] = await this.db
             .select({ referenceId: leads.referenceId })
             .from(leads)
-            .where(and(eq(leads.tenantId, tenant.id), eq(leads.idempotencyKey, idempotencyKey)))
+            .where(and(eq(leads.tenantId, row.id), eq(leads.idempotencyKey, idempotencyKey)))
             .limit(1);
 
           if (existing) {
             this.logger.info(
               {
                 referenceId: existing.referenceId,
-                siteSlug: tenant.slug,
-                niche: tenant.niche,
+                siteSlug: row.slug,
+                nicheSlug: row.nicheSlug,
               },
               'lead.deduplicated',
             );

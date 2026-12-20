@@ -1,12 +1,17 @@
+import { and, eq, isNotNull, isNull } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
 import type { AppDatabase } from '../db/client.js';
 import {
   notificationDeliveries,
+  tenantChannels,
+  tenants,
+  type ChannelEnvironment,
   type DeliveryStatus,
   type LeadRow,
   type NotificationDeliveryRow,
   type TenantRow,
 } from '../db/schema.js';
+import { decryptChannelSecret, SecretDecryptionError, type SecretKeyring } from '../lib/crypto.js';
 import { parseDiscordWebhookUrl } from '../lib/webhook-url.js';
 import { getNiche } from '../niches/registry.js';
 import type { DiscordWebhookPayload } from '../niches/types.js';
@@ -16,6 +21,8 @@ export type FetchLike = typeof fetch;
 export interface NotificationDispatcherOptions {
   db: AppDatabase;
   logger: FastifyBaseLogger;
+  secretsKeyring: SecretKeyring;
+  allowLiveDelivery: boolean;
   defaultSandboxWebhookUrl: string | null;
   internalAuditWebhookUrl: string | null;
   fetchImpl?: FetchLike;
@@ -52,12 +59,12 @@ export class NotificationDispatcher {
    * response (preserving the <12s frontend timeout budget). Tracked for
    * graceful Heroku SIGTERM drain.
    */
-  enqueue(lead: LeadRow, tenant: TenantRow): void {
-    const task = this.dispatch(lead, tenant, { isReplay: false, forceSandbox: false })
+  enqueue(lead: LeadRow): void {
+    const task = this.dispatch(lead, { isReplay: false, forceSandbox: false })
       .then(() => undefined)
       .catch((err) => {
         this.options.logger.error(
-          { err, leadId: lead.id, siteSlug: tenant.slug },
+          { err, leadId: lead.id, siteSlug: lead.siteSlug },
           'Unhandled error during async notification dispatch',
         );
       });
@@ -70,14 +77,14 @@ export class NotificationDispatcher {
 
   /**
    * Synchronously executes replay for the Admin API and returns the newly
-   * recorded audit rows. Still enforces the hard sandbox invariant.
+   * recorded audit rows. Strictly enforces both tenant state AND
+   * `lead.routingModeAtCapture === 'live'`.
    */
   async replay(
     lead: LeadRow,
-    tenant: TenantRow,
     opts: { forceSandbox?: boolean } = {},
   ): Promise<NotificationDeliveryRow[]> {
-    return this.dispatch(lead, tenant, {
+    return this.dispatch(lead, {
       isReplay: true,
       forceSandbox: opts.forceSandbox ?? false,
     });
@@ -103,32 +110,62 @@ export class NotificationDispatcher {
 
   private async dispatch(
     lead: LeadRow,
-    tenant: TenantRow,
     opts: { isReplay: boolean; forceSandbox: boolean },
   ): Promise<NotificationDeliveryRow[]> {
-    if (tenant.routingMode === 'disabled') {
+    // Re-read fresh tenant state from DB (never trust a cached/ingested snapshot)
+    const [tenant] = await this.options.db
+      .select()
+      .from(tenants)
+      .where(eq(tenants.id, lead.tenantId))
+      .limit(1);
+
+    if (!tenant || tenant.routingMode === 'disabled' || tenant.lifecycleStage === 'archived') {
       return [];
     }
 
-    // HARD PRE-SALE SAFETY INVARIANT:
-    // Unless routingMode is explicitly 'live' AND forceSandbox is false,
-    // NEVER read or invoke tenant.notificationConfig.discord.liveWebhookUrl.
-    const effectiveEnv: 'sandbox' | 'live' =
-      tenant.routingMode === 'live' && !opts.forceSandbox ? 'live' : 'sandbox';
+    // MULTI-LAYER PRE-SALE SAFETY INVARIANT:
+    // Live delivery requires ALL of:
+    //   1. Not explicitly forced to sandbox
+    //   2. Lead itself was captured in 'live' mode (prevents replaying old sandbox leads to real clients!)
+    //   3. Tenant is currently 'live' AND lifecycle_stage === 'active'
+    const wantsLive =
+      !opts.forceSandbox &&
+      lead.routingModeAtCapture === 'live' &&
+      tenant.routingMode === 'live' &&
+      tenant.lifecycleStage === 'active';
 
-    const niche = getNiche(tenant.niche);
+    const effectiveEnv: ChannelEnvironment = wantsLive ? 'live' : 'sandbox';
+    const niche = getNiche(tenant.nicheSlug);
     const payload = this.buildDiscordPayload(lead, tenant, effectiveEnv, opts.isReplay, niche);
     const recorded: NotificationDeliveryRow[] = [];
 
     if (effectiveEnv === 'sandbox') {
-      const rawSandboxUrl =
-        tenant.notificationConfig.discord?.sandboxWebhookUrl ??
-        this.options.defaultSandboxWebhookUrl;
+      const [sandboxChannel] = await this.options.db
+        .select()
+        .from(tenantChannels)
+        .where(
+          and(
+            eq(tenantChannels.tenantId, tenant.id),
+            eq(tenantChannels.environment, 'sandbox'),
+            eq(tenantChannels.provider, 'discord'),
+            eq(tenantChannels.isEnabled, true),
+            isNull(tenantChannels.revokedAt),
+          ),
+        )
+        .limit(1);
 
-      if (!rawSandboxUrl) {
+      if (sandboxChannel) {
+        const row = await this.deliverEncryptedChannel(lead, tenant, sandboxChannel, payload);
+        recorded.push(row);
+        return recorded;
+      }
+
+      const fallbackUrl = this.options.defaultSandboxWebhookUrl;
+      if (!fallbackUrl) {
         const row = await this.recordDelivery({
           leadId: lead.id,
           tenantId: tenant.id,
+          channelId: null,
           channel: 'sink',
           targetEnv: 'sandbox',
           destinationLabel: 'sink:sandbox-no-webhook',
@@ -138,26 +175,23 @@ export class NotificationDispatcher {
           errorMessage: null,
           attemptCount: 1,
         });
-        this.options.logger.info(
-          { leadId: lead.id, referenceId: lead.referenceId, siteSlug: tenant.slug },
-          'Sandbox lead recorded to sink (no sandbox Discord webhook configured)',
-        );
         recorded.push(row);
         return recorded;
       }
 
-      const parsed = parseDiscordWebhookUrl(rawSandboxUrl);
+      const parsed = parseDiscordWebhookUrl(fallbackUrl);
       if (!parsed) {
         const row = await this.recordDelivery({
           leadId: lead.id,
           tenantId: tenant.id,
+          channelId: null,
           channel: 'discord',
           targetEnv: 'sandbox',
           destinationLabel: 'discord:webhook/invalid',
           status: 'failed',
           httpStatus: null,
           providerMessageId: null,
-          errorMessage: 'Configured sandbox Discord webhook URL is invalid.',
+          errorMessage: 'Configured default sandbox Discord webhook URL is invalid.',
           attemptCount: 1,
         });
         recorded.push(row);
@@ -168,6 +202,7 @@ export class NotificationDispatcher {
       const row = await this.recordDelivery({
         leadId: lead.id,
         tenantId: tenant.id,
+        channelId: null,
         channel: 'discord',
         targetEnv: 'sandbox',
         destinationLabel: parsed.maskedLabel,
@@ -181,38 +216,58 @@ export class NotificationDispatcher {
       return recorded;
     }
 
-    // LIVE MODE
-    const rawLiveUrl = tenant.notificationConfig.discord?.liveWebhookUrl ?? null;
-    const parsedLive = rawLiveUrl ? parseDiscordWebhookUrl(rawLiveUrl) : null;
-
-    if (!parsedLive) {
+    // LIVE MODE: First enforce the environment-level kill switch
+    // (Staging / dev / Neon preview branches leave ALLOW_LIVE_DELIVERY=false)
+    if (!this.options.allowLiveDelivery) {
       const row = await this.recordDelivery({
         leadId: lead.id,
         tenantId: tenant.id,
+        channelId: null,
+        channel: 'sink',
+        targetEnv: 'live',
+        destinationLabel: 'env:live-delivery-disabled',
+        status: 'suppressed_env_killswitch',
+        httpStatus: null,
+        providerMessageId: null,
+        errorMessage: 'Live delivery suppressed because ALLOW_LIVE_DELIVERY is not enabled.',
+        attemptCount: 1,
+      });
+      recorded.push(row);
+      return recorded;
+    }
+
+    const [liveChannel] = await this.options.db
+      .select()
+      .from(tenantChannels)
+      .where(
+        and(
+          eq(tenantChannels.tenantId, tenant.id),
+          eq(tenantChannels.environment, 'live'),
+          eq(tenantChannels.provider, 'discord'),
+          eq(tenantChannels.isEnabled, true),
+          isNotNull(tenantChannels.verifiedAt),
+          isNull(tenantChannels.revokedAt),
+        ),
+      )
+      .limit(1);
+
+    if (!liveChannel) {
+      const row = await this.recordDelivery({
+        leadId: lead.id,
+        tenantId: tenant.id,
+        channelId: null,
         channel: 'discord',
         targetEnv: 'live',
-        destinationLabel: rawLiveUrl ? 'discord:webhook/invalid' : 'discord:webhook/unconfigured',
+        destinationLabel: 'discord:webhook/unconfigured',
         status: 'failed',
         httpStatus: null,
         providerMessageId: null,
-        errorMessage: 'Tenant is in live mode but has no valid live Discord webhook URL.',
+        errorMessage: 'Tenant is in live mode but has no active, verified live Discord channel.',
         attemptCount: 1,
       });
       recorded.push(row);
     } else {
-      const sendResult = await this.sendDiscordWebhook(parsedLive.url, payload);
-      const row = await this.recordDelivery({
-        leadId: lead.id,
-        tenantId: tenant.id,
-        channel: 'discord',
-        targetEnv: 'live',
-        destinationLabel: parsedLive.maskedLabel,
-        status: sendResult.ok ? 'sent' : 'failed',
-        httpStatus: sendResult.httpStatus,
-        providerMessageId: sendResult.providerMessageId,
-        errorMessage: sendResult.errorMessage,
-        attemptCount: sendResult.attemptCount,
-      });
+      const row = await this.deliverEncryptedChannel(lead, tenant, liveChannel, payload);
       recorded.push(row);
     }
 
@@ -224,6 +279,7 @@ export class NotificationDispatcher {
         const auditRow = await this.recordDelivery({
           leadId: lead.id,
           tenantId: tenant.id,
+          channelId: null,
           channel: 'discord',
           targetEnv: 'live',
           destinationLabel: `audit:${parsedAudit.maskedLabel}`,
@@ -240,6 +296,80 @@ export class NotificationDispatcher {
     return recorded;
   }
 
+  private async deliverEncryptedChannel(
+    lead: LeadRow,
+    tenant: TenantRow,
+    channelRow: typeof tenantChannels.$inferSelect,
+    payload: DiscordWebhookPayload,
+  ): Promise<NotificationDeliveryRow> {
+    let decryptedUrl: string;
+    try {
+      decryptedUrl = decryptChannelSecret(
+        {
+          ciphertext: channelRow.secretCiphertext,
+          nonce: channelRow.secretNonce,
+          authTag: channelRow.secretAuthTag,
+          keyVersion: channelRow.secretKeyVersion,
+        },
+        {
+          tenantId: tenant.id,
+          channelId: channelRow.id,
+          environment: channelRow.environment,
+          provider: channelRow.provider,
+        },
+        this.options.secretsKeyring,
+      );
+    } catch (err) {
+      const message =
+        err instanceof SecretDecryptionError ? err.message : 'Failed to decrypt channel secret.';
+      return this.recordDelivery({
+        leadId: lead.id,
+        tenantId: tenant.id,
+        channelId: channelRow.id,
+        channel: channelRow.provider,
+        targetEnv: channelRow.environment,
+        destinationLabel: channelRow.destinationHint,
+        status: 'failed',
+        httpStatus: null,
+        providerMessageId: null,
+        errorMessage: message,
+        attemptCount: 1,
+      });
+    }
+
+    const parsed = parseDiscordWebhookUrl(decryptedUrl);
+    if (!parsed) {
+      return this.recordDelivery({
+        leadId: lead.id,
+        tenantId: tenant.id,
+        channelId: channelRow.id,
+        channel: channelRow.provider,
+        targetEnv: channelRow.environment,
+        destinationLabel: channelRow.destinationHint,
+        status: 'failed',
+        httpStatus: null,
+        providerMessageId: null,
+        errorMessage: 'Decrypted channel URL failed Discord webhook validation.',
+        attemptCount: 1,
+      });
+    }
+
+    const sendResult = await this.sendDiscordWebhook(parsed.url, payload);
+    return this.recordDelivery({
+      leadId: lead.id,
+      tenantId: tenant.id,
+      channelId: channelRow.id,
+      channel: channelRow.provider,
+      targetEnv: channelRow.environment,
+      destinationLabel: channelRow.destinationHint,
+      status: sendResult.ok ? 'sent' : 'failed',
+      httpStatus: sendResult.httpStatus,
+      providerMessageId: sendResult.providerMessageId,
+      errorMessage: sendResult.errorMessage,
+      attemptCount: sendResult.attemptCount,
+    });
+  }
+
   private buildDiscordPayload(
     lead: LeadRow,
     tenant: TenantRow,
@@ -252,7 +382,7 @@ export class NotificationDispatcher {
       isReplay,
       tenant: {
         slug: tenant.slug,
-        niche: tenant.niche,
+        niche: tenant.nicheSlug,
         displayName: tenant.displayName,
       },
       lead: {
@@ -290,8 +420,8 @@ export class NotificationDispatcher {
           footer: {
             text:
               targetEnv === 'sandbox'
-                ? `SANDBOX MODE — prospect was NOT notified • ${tenant.niche}/${tenant.slug}`
-                : `LIVE MODE • ${tenant.niche}/${tenant.slug}`,
+                ? `SANDBOX MODE — prospect was NOT notified • ${tenant.nicheSlug}/${tenant.slug}`
+                : `LIVE MODE • ${tenant.nicheSlug}/${tenant.slug}`,
           },
           timestamp: lead.submittedAt.toISOString(),
         },
@@ -321,6 +451,7 @@ export class NotificationDispatcher {
             Accept: 'application/json',
           },
           body: JSON.stringify(payload),
+          redirect: 'error',
           signal: controller.signal,
         });
 
@@ -398,6 +529,7 @@ export class NotificationDispatcher {
   private async recordDelivery(input: {
     leadId: string;
     tenantId: string;
+    channelId: string | null;
     channel: string;
     targetEnv: 'sandbox' | 'live';
     destinationLabel: string;
@@ -412,6 +544,7 @@ export class NotificationDispatcher {
       .values({
         leadId: input.leadId,
         tenantId: input.tenantId,
+        channelId: input.channelId,
         channel: input.channel,
         targetEnv: input.targetEnv,
         destinationLabel: input.destinationLabel,

@@ -19,6 +19,7 @@ export function registerLeadRoutes(app: FastifyInstance, deps: LeadRoutesDeps): 
     const result = await deps.ingestion.ingest({
       rawBody: request.body,
       hostHeader: request.headers.host,
+      originHeader: request.headers.origin,
       clientIp: request.ip,
       userAgent: request.headers['user-agent'],
     });
@@ -44,6 +45,7 @@ export function registerLeadRoutes(app: FastifyInstance, deps: LeadRoutesDeps): 
         rawBody: request.body,
         explicitNiche: request.params.niche,
         hostHeader: request.headers.host,
+        originHeader: request.headers.origin,
         clientIp: request.ip,
         userAgent: request.headers['user-agent'],
       });

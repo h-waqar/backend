@@ -22,8 +22,9 @@ export const gwerkzTenant: TenantSeedDefinition = {
   displayName: 'G-WERKZ DETAIL',
   payloadProfile: 'car-detailing.gwerkz',
   referencePrefix: 'GW',
+  defaultLifecycleStage: 'demo',
   defaultRoutingMode: 'sandbox',
-  allowedOrigins: ['https://g-werkz.v3.cardetailing.hwaqar.me'],
+  bootstrapHostnames: ['g-werkz.v3.cardetailing.hwaqar.me'],
   profile: {
     profileKey: 'car-detailing.gwerkz',
     description: 'G-WERKZ DETAIL (Carrollton, TX) lead payload.',

@@ -9,11 +9,12 @@ This service is a **multi-tenant Lead Capture API** (Fastify v5, TypeScript ESM,
 - `src/routes/`, `src/services/`, `src/db/`, `src/lib/` — shared HTTP, ingestion, notification, database, and security plumbing.
 
 ## Non-Negotiable Safety Rules
-1. **Pre-Sale Sandbox Invariant:** All newly seeded or created tenants MUST default to `routing_mode = 'sandbox'`. Never allow `notification-dispatcher.ts` to read or call `liveWebhookUrl` unless `tenant.routingMode === 'live'`.
-2. **Error Contract (`apex` compatibility):** Every `4xx`/`5xx` response MUST return `{ "ok": false, "message": "<human-readable string>" }`. Never expose raw stack traces or Fastify default error bodies without `ok: false` and `message`.
-3. **Bare Reference IDs:** Always return reference IDs without a leading `#` (e.g., `GW-2026-4K9M`).
-4. **No Secrets in Git or Logs:** Never commit `.env`, `.env.local`, `.neon`, or raw Discord webhook tokens. Always mask webhook URLs in logs and Admin API responses.
-5. **Neon Pooled vs. Direct URLs:** Use `DATABASE_URL` (`-pooler`) for runtime queries and `DATABASE_URL_UNPOOLED` (direct) for Drizzle migrations (`src/db/migrate.ts` / `drizzle-kit`).
+1. **Pre-Sale Sandbox Invariant (DB + Code):** All newly seeded or created tenants MUST start in `lifecycle_stage IN ('demo', 'prospect')` and `routing_mode = 'sandbox'`. Postgres `CHECK` constraints enforce `routing_mode = 'live'` only when `lifecycle_stage = 'active'` and attributed, and `notification-dispatcher.ts` requires `lead.routingModeAtCapture === 'live'`, `tenant.routingMode === 'live'`, `tenant.lifecycleStage === 'active'`, AND `ALLOW_LIVE_DELIVERY === true`.
+2. **Encrypted Write-Only Channel Secrets:** Store webhook/destination credentials ONLY in `tenant_channels` encrypted with per-environment AES-256-GCM (`SECRETS_ENCRYPTION_KEY` differs between `production` and `staging`/`dev` so Neon branch clones cannot decrypt live prod webhooks). Never return ciphertext or raw tokens from Admin APIs.
+3. **Error Contract (`apex` compatibility):** Every `4xx`/`5xx` response MUST return `{ "ok": false, "message": "<human-readable string>" }`. Never expose raw stack traces or Fastify default error bodies without `ok: false` and `message`.
+4. **Bare Reference IDs:** Always return reference IDs without a leading `#` (e.g., `GW-2026-4K9M`).
+5. **No Secrets in Git or Logs:** Never commit `.env`, `.env.local`, `.neon`, encryption keys, or raw Discord webhook tokens.
+6. **Neon Pooled vs. Direct URLs:** Use `DATABASE_URL` (`-pooler`) for runtime queries and `DATABASE_URL_UNPOOLED` (direct) for Drizzle migrations (`src/db/migrate.ts` / `drizzle-kit`).
 
 ## Onboarding New Clients or Niches
 - **New tenant in an existing niche:** Add `src/niches/<niche>/tenants/<slug>.ts` and register it in `src/niches/<niche>/index.ts` (or create it dynamically via `POST /v1/admin/tenants` using `<niche>.generic`).

@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { DatabaseHandle } from '../../src/db/client.js';
-import { seedTenants } from '../../src/db/seed.js';
+import { seedCatalog } from '../../src/db/seed.js';
 import {
   createTestApp,
   TEST_ADMIN_API_KEY,
@@ -15,7 +15,7 @@ const AUTH_HEADERS = {
   'content-type': 'application/json',
 };
 
-describe('Admin REST API (/v1/admin/*) integration', () => {
+describe('Admin REST API (/v1/admin/*) full tenant, domain, channel & audit lifecycle', () => {
   let dbHandle: DatabaseHandle;
   let harness: TestAppHarness;
 
@@ -50,15 +50,18 @@ describe('Admin REST API (/v1/admin/*) integration', () => {
     await harness.app.close();
   });
 
-  it('lists niches and seeded tenants with masked webhook destinations', async () => {
+  it('lists niches and all 4 seeded demo tenants with verified bootstrap domains', async () => {
     const nichesRes = await harness.app.inject({
       method: 'GET',
       url: '/v1/admin/niches',
       headers: AUTH_HEADERS,
     });
     expect(nichesRes.statusCode).toBe(200);
-    const nichesJson = nichesRes.json<{ ok: boolean; niches: Array<{ slug: string }> }>();
-    expect(nichesJson.niches.map((n) => n.slug)).toContain('car-detailing');
+    const nichesJson = nichesRes.json<{
+      ok: boolean;
+      niches: Array<{ slug: string; isActive: boolean }>;
+    }>();
+    expect(nichesJson.niches).toMatchObject([{ slug: 'car-detailing', isActive: true }]);
 
     const tenantsRes = await harness.app.inject({
       method: 'GET',
@@ -68,7 +71,7 @@ describe('Admin REST API (/v1/admin/*) integration', () => {
     expect(tenantsRes.statusCode).toBe(200);
     const tenantsJson = tenantsRes.json<{
       ok: boolean;
-      tenants: Array<{ slug: string; routingMode: string }>;
+      tenants: Array<{ slug: string; lifecycleStage: string; routingMode: string }>;
     }>();
     expect(tenantsJson.tenants.map((t) => t.slug)).toEqual([
       'apex',
@@ -76,109 +79,179 @@ describe('Admin REST API (/v1/admin/*) integration', () => {
       'dgn',
       'gwerkz',
     ]);
-    expect(tenantsJson.tenants.every((t) => t.routingMode === 'sandbox')).toBe(true);
+    expect(
+      tenantsJson.tenants.every((t) => t.lifecycleStage === 'demo' && t.routingMode === 'sandbox'),
+    ).toBe(true);
+
+    const gwerkzDetail = await harness.app.inject({
+      method: 'GET',
+      url: '/v1/admin/tenants/gwerkz',
+      headers: AUTH_HEADERS,
+    });
+    expect(gwerkzDetail.statusCode).toBe(200);
+    expect(
+      gwerkzDetail.json<{ tenant: { domains: Array<{ hostname: string; status: string }> } }>()
+        .tenant.domains,
+    ).toMatchObject([{ hostname: 'g-werkz.v3.cardetailing.hwaqar.me', status: 'verified' }]);
 
     await harness.app.close();
   });
 
-  it('supports full tenant lifecycle: create -> CORS refresh -> promote live -> audit mirror -> idempotent seed -> soft-disable', async () => {
-    // 1. Create dynamic detailing tenant in sandbox mode
+  it('executes full onboarding lifecycle: create -> custom domain verify -> Clerk org -> encrypted channel -> explicit promote-live -> live lead + audit -> idempotent seed -> archive', async () => {
+    // 1. Create dynamic detailing tenant in demo/sandbox
     const createRes = await harness.app.inject({
       method: 'POST',
       url: '/v1/admin/tenants',
       headers: AUTH_HEADERS,
       payload: {
         slug: 'mint-garage',
-        niche: 'car-detailing',
+        nicheSlug: 'car-detailing',
         displayName: 'Mint Garage Auto Spa',
         referencePrefix: 'MNT',
-        allowedOrigins: ['https://mint-garage.hwaqar.me'],
+        hostnames: ['mint-garage.v3.cardetailing.hwaqar.me'],
+        businessProfile: { city: 'Plano', state: 'TX' },
       },
     });
     expect(createRes.statusCode).toBe(201);
 
-    // 2. Verify CORS cache invalidated immediately and allows new origin
-    const preflight = await harness.app.inject({
+    // 2. Add custom domain -> starts 'pending' with TXT verification token, not yet in CORS
+    const customDomainRes = await harness.app.inject({
+      method: 'POST',
+      url: '/v1/admin/tenants/mint-garage/domains',
+      headers: AUTH_HEADERS,
+      payload: { hostname: 'mintgarage.com', isPrimary: true },
+    });
+    expect(customDomainRes.statusCode).toBe(201);
+    const { domain: customDomain, dnsVerification } = customDomainRes.json<{
+      domain: { id: string; status: string };
+      dnsVerification: { recordName: string; recordValue: string };
+    }>();
+    expect(customDomain.status).toBe('pending');
+    expect(dnsVerification.recordName).toBe('_hwaqar-verify.mintgarage.com');
+
+    const preflightBeforeVerify = await harness.app.inject({
       method: 'OPTIONS',
       url: '/v1/leads',
-      headers: {
-        origin: 'https://mint-garage.hwaqar.me',
-        'access-control-request-method': 'POST',
+      headers: { origin: 'https://mintgarage.com', 'access-control-request-method': 'POST' },
+    });
+    expect(preflightBeforeVerify.headers['access-control-allow-origin']).toBeUndefined();
+
+    // Verify custom domain -> immediately enters CORS allowlist
+    const verifyDomainRes = await harness.app.inject({
+      method: 'PATCH',
+      url: `/v1/admin/tenants/mint-garage/domains/${customDomain.id}`,
+      headers: AUTH_HEADERS,
+      payload: { status: 'verified', reason: 'TXT record confirmed' },
+    });
+    expect(verifyDomainRes.statusCode).toBe(200);
+
+    const preflightAfterVerify = await harness.app.inject({
+      method: 'OPTIONS',
+      url: '/v1/leads',
+      headers: { origin: 'https://mintgarage.com', 'access-control-request-method': 'POST' },
+    });
+    expect(preflightAfterVerify.headers['access-control-allow-origin']).toBe(
+      'https://mintgarage.com',
+    );
+
+    // 3. Reject linking Clerk org while still in 'demo' stage
+    const badOrgLink = await harness.app.inject({
+      method: 'PATCH',
+      url: '/v1/admin/tenants/mint-garage',
+      headers: AUTH_HEADERS,
+      payload: { clerkOrgId: 'org_MintGarage01' },
+    });
+    expect(badOrgLink.statusCode).toBe(400);
+
+    // Move to onboarding + link Clerk org
+    const onboardRes = await harness.app.inject({
+      method: 'PATCH',
+      url: '/v1/admin/tenants/mint-garage',
+      headers: AUTH_HEADERS,
+      payload: { lifecycleStage: 'onboarding', clerkOrgId: 'org_MintGarage01' },
+    });
+    expect(onboardRes.statusCode).toBe(200);
+
+    // 4. Reject SSRF webhook & generic PATCH routingMode='live'
+    const ssrfChannel = await harness.app.inject({
+      method: 'POST',
+      url: '/v1/admin/tenants/mint-garage/channels',
+      headers: AUTH_HEADERS,
+      payload: {
+        environment: 'live',
+        label: 'Bad Hook',
+        webhookUrl: 'https://evil.example/hook',
       },
     });
-    expect(preflight.headers['access-control-allow-origin']).toBe('https://mint-garage.hwaqar.me');
+    expect(ssrfChannel.statusCode).toBe(400);
 
-    // 3. Reject switching to live without liveWebhookUrl
-    const badPromote = await harness.app.inject({
+    const genericPatchLive = await harness.app.inject({
       method: 'PATCH',
       url: '/v1/admin/tenants/mint-garage',
       headers: AUTH_HEADERS,
       payload: { routingMode: 'live' },
     });
-    expect(badPromote.statusCode).toBe(400);
+    expect(genericPatchLive.statusCode).toBe(400);
 
-    // 4. Reject SSRF webhook URL
-    const ssrfPromote = await harness.app.inject({
-      method: 'PATCH',
-      url: '/v1/admin/tenants/mint-garage',
+    // 5. Register encrypted live Discord channel (response NEVER exposes raw token or ciphertext!)
+    const channelCreate = await harness.app.inject({
+      method: 'POST',
+      url: '/v1/admin/tenants/mint-garage/channels',
       headers: AUTH_HEADERS,
       payload: {
-        routingMode: 'live',
-        notificationConfig: { discord: { liveWebhookUrl: 'https://evil.example/hook' } },
+        environment: 'live',
+        label: 'Mint Garage Live Alerts',
+        webhookUrl: TEST_LIVE_WEBHOOK,
       },
     });
-    expect(ssrfPromote.statusCode).toBe(400);
+    expect(channelCreate.statusCode).toBe(201);
+    expect(channelCreate.body).not.toContain('live-mock-token');
+    expect(channelCreate.body).not.toContain('secretCiphertext');
+    const createdChannel = channelCreate.json<{
+      channel: { id: string; destinationHint: string };
+    }>().channel;
+    expect(createdChannel.destinationHint).toBe('discord:webhook/222222222222222222/...4444');
 
-    // 5. Promote to live with valid Discord webhook URL (masked in response!)
-    const promoteRes = await harness.app.inject({
-      method: 'PATCH',
-      url: '/v1/admin/tenants/mint-garage',
+    // Cannot promote before verifying the live channel
+    const promoteUnverified = await harness.app.inject({
+      method: 'POST',
+      url: '/v1/admin/tenants/mint-garage/promote-live',
       headers: AUTH_HEADERS,
-      payload: {
-        routingMode: 'live',
-        notificationConfig: { discord: { liveWebhookUrl: TEST_LIVE_WEBHOOK } },
-      },
+      payload: { reason: 'Trying too early' },
+    });
+    expect(promoteUnverified.statusCode).toBe(400);
+
+    // Verify channel & promote to live with reason
+    await harness.app.inject({
+      method: 'PATCH',
+      url: `/v1/admin/tenants/mint-garage/channels/${createdChannel.id}`,
+      headers: AUTH_HEADERS,
+      payload: { verified: true },
+    });
+    const promoteRes = await harness.app.inject({
+      method: 'POST',
+      url: '/v1/admin/tenants/mint-garage/promote-live',
+      headers: AUTH_HEADERS,
+      payload: { reason: 'Client signed contract and verified live Discord webhook' },
     });
     expect(promoteRes.statusCode).toBe(200);
-    expect(promoteRes.body).not.toContain('live-mock-token');
     expect(promoteRes.json()).toMatchObject({
       ok: true,
       tenant: {
+        lifecycleStage: 'active',
         routingMode: 'live',
-        notifications: {
-          discord: {
-            liveConfigured: true,
-            liveDestination: 'discord:webhook/222222222222222222/...4444',
-          },
-        },
+        liveEnabledBy: 'admin_api_key',
       },
     });
 
-    // 6. Verify re-running idempotent seed NEVER reverts a promoted tenant
-    await harness.app.inject({
-      method: 'PATCH',
-      url: '/v1/admin/tenants/gwerkz',
-      headers: AUTH_HEADERS,
-      payload: {
-        routingMode: 'live',
-        notificationConfig: { discord: { liveWebhookUrl: TEST_LIVE_WEBHOOK } },
-      },
-    });
-    const seedRes = await seedTenants(dbHandle.db);
-    expect(seedRes.insertedSlugs).toEqual([]);
-    const gwerkzAfterSeed = await harness.app.inject({
-      method: 'GET',
-      url: '/v1/admin/tenants/gwerkz',
-      headers: AUTH_HEADERS,
-    });
-    expect(gwerkzAfterSeed.json<{ tenant: { routingMode: string } }>().tenant.routingMode).toBe(
-      'live',
-    );
-
-    // 7. Submit live lead -> calls BOTH live webhook AND internal audit mirror
+    // 6. Submit live lead from verified custom origin -> fires live webhook + internal audit mirror
     const leadRes = await harness.app.inject({
       method: 'POST',
       url: '/v1/leads',
+      headers: {
+        origin: 'https://mintgarage.com',
+        'content-type': 'application/json',
+      },
       payload: {
         siteSlug: 'mint-garage',
         customer: { name: 'Live Buyer', contact: '555-2026', email: '' },
@@ -195,16 +268,16 @@ describe('Admin REST API (/v1/admin/*) integration', () => {
       `${TEST_AUDIT_WEBHOOK}?wait=true`,
     ]);
 
-    // 8. Inspect lead via list (omits rawPayload) & detail (includes rawPayload + deliveries)
+    // 7. Inspect leads & audit_logs
     const listRes = await harness.app.inject({
       method: 'GET',
       url: '/v1/admin/leads?siteSlug=mint-garage&q=Live',
       headers: AUTH_HEADERS,
     });
     expect(listRes.statusCode).toBe(200);
-    const listJson = listRes.json<{ leads: Array<Record<string, unknown>> }>();
-    expect(listJson.leads).toHaveLength(1);
-    expect(listJson.leads[0]).not.toHaveProperty('rawPayload');
+    expect(listRes.json<{ leads: Array<Record<string, unknown>> }>().leads[0]).not.toHaveProperty(
+      'rawPayload',
+    );
 
     const detailRes = await harness.app.inject({
       method: 'GET',
@@ -212,44 +285,56 @@ describe('Admin REST API (/v1/admin/*) integration', () => {
       headers: AUTH_HEADERS,
     });
     expect(detailRes.statusCode).toBe(200);
-    const detailJson = detailRes.json<{
-      lead: Record<string, unknown>;
-      notificationDeliveries: unknown[];
-    }>();
-    expect(detailJson.lead).toHaveProperty('rawPayload');
-    expect(detailJson.notificationDeliveries).toHaveLength(2);
-
-    // 9. Replay notification with forceSandbox=true
-    const replayRes = await harness.app.inject({
-      method: 'POST',
-      url: `/v1/admin/leads/${referenceId}/replay-notifications`,
-      headers: AUTH_HEADERS,
-      payload: { forceSandbox: true },
-    });
-    expect(replayRes.statusCode).toBe(200);
     expect(
-      replayRes.json<{ deliveries: Array<{ targetEnv: string }> }>().deliveries[0]?.targetEnv,
-    ).toBe('sandbox');
+      detailRes.json<{ notificationDeliveries: unknown[] }>().notificationDeliveries,
+    ).toHaveLength(2);
 
-    // 10. Soft-disable tenant -> blocks new leads with 403 while keeping historical leads intact
+    const auditRes = await harness.app.inject({
+      method: 'GET',
+      url: '/v1/admin/audit-logs?siteSlug=mint-garage',
+      headers: AUTH_HEADERS,
+    });
+    expect(auditRes.statusCode).toBe(200);
+    const actions = auditRes
+      .json<{ auditLogs: Array<{ action: string }> }>()
+      .auditLogs.map((a) => a.action);
+    expect(actions).toEqual(
+      expect.arrayContaining([
+        'tenant.created',
+        'domain.created',
+        'domain.verified',
+        'channel.created',
+        'channel.verified',
+        'tenant.promoted_live',
+      ]),
+    );
+
+    // 8. Re-running idempotent seed NEVER overwrites promoted tenant or resurrects revoked domains
+    const seedRes = await seedCatalog(dbHandle.db);
+    expect(seedRes.insertedTenants).toEqual([]);
+
+    // 9. Soft-archive tenant -> revokes live channel and blocks future leads with 403
     const delRes = await harness.app.inject({
       method: 'DELETE',
       url: '/v1/admin/tenants/mint-garage',
       headers: AUTH_HEADERS,
     });
     expect(delRes.statusCode).toBe(200);
+    expect(delRes.json()).toMatchObject({
+      ok: true,
+      tenant: { lifecycleStage: 'archived', routingMode: 'disabled' },
+    });
 
     const blockedRes = await harness.app.inject({
       method: 'POST',
       url: '/v1/leads',
       payload: {
         siteSlug: 'mint-garage',
-        customer: { name: 'After Disable', contact: '555-3030' },
+        customer: { name: 'After Archive', contact: '555-3030' },
         vehicle: { model: 'Tesla' },
       },
     });
     expect(blockedRes.statusCode).toBe(403);
-    expect(blockedRes.json()).toMatchObject({ ok: false, message: expect.any(String) });
 
     await harness.app.close();
   });

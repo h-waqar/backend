@@ -35,8 +35,9 @@ export const dgnTenant: TenantSeedDefinition = {
   displayName: 'DGN Garage',
   payloadProfile: 'car-detailing.dgn',
   referencePrefix: 'DGN',
+  defaultLifecycleStage: 'demo',
   defaultRoutingMode: 'sandbox',
-  allowedOrigins: ['https://dgn-garage.v3.cardetailing.hwaqar.me'],
+  bootstrapHostnames: ['dgn-garage.v3.cardetailing.hwaqar.me'],
   profile: {
     profileKey: 'car-detailing.dgn',
     description: 'DGN Garage (Garland, TX) lead payload with optional blank email.',

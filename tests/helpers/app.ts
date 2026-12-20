@@ -1,9 +1,16 @@
 import { buildApp, type AppContext } from '../../src/app.js';
 import type { AppDatabase } from '../../src/db/client.js';
+import { buildKeyring } from '../../src/lib/crypto.js';
 import type { AppEnv } from '../../src/lib/env.js';
 import type { FetchLike } from '../../src/services/notification-dispatcher.js';
 
 export const TEST_ADMIN_API_KEY = 'test-admin-api-key-0123456789abcdef012345';
+export const TEST_ADMIN_ORIGIN = 'https://admin.hwaqar.dev';
+export const TEST_ENCRYPTION_KEY_PROD =
+  '1111111111111111111111111111111111111111111111111111111111111111';
+export const TEST_ENCRYPTION_KEY_STAGING =
+  '9999999999999999999999999999999999999999999999999999999999999999';
+
 export const TEST_SANDBOX_WEBHOOK =
   'https://discord.com/api/webhooks/111111111111111111/sandbox-mock-token-aaaa1111bbbb2222';
 export const TEST_LIVE_WEBHOOK =
@@ -51,8 +58,11 @@ export async function createTestApp(
     databaseSsl: 'auto',
     adminApiKey: TEST_ADMIN_API_KEY,
     ipHashSalt: 'test-ip-hash-salt-0123456789',
+    secretsKeyring: buildKeyring({ activeVersion: 1, activeKeyRaw: TEST_ENCRYPTION_KEY_PROD }),
+    allowLiveDelivery: true,
     trustProxyHops: 1,
     extraAllowedOrigins: ['http://localhost:4321'],
+    adminAllowedOrigins: [TEST_ADMIN_ORIGIN],
     discordSandboxWebhookUrl: TEST_SANDBOX_WEBHOOK,
     discordInternalAuditWebhookUrl: null,
     rateLimitLeadsMax: 50,

@@ -32,8 +32,9 @@ export const detailDoctorTenant: TenantSeedDefinition = {
   displayName: 'Detail Doctor',
   payloadProfile: 'car-detailing.detail-doctor',
   referencePrefix: 'DD',
+  defaultLifecycleStage: 'demo',
   defaultRoutingMode: 'sandbox',
-  allowedOrigins: ['https://detail-doctor.v3.cardetailing.hwaqar.me'],
+  bootstrapHostnames: ['detail-doctor.v3.cardetailing.hwaqar.me'],
   profile: {
     profileKey: 'car-detailing.detail-doctor',
     description: 'Detail Doctor (Downtown Plano, TX) lead payload with dropoffWindow & modifiers.',

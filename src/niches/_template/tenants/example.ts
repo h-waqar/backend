@@ -7,7 +7,8 @@ export const exampleTenant: TenantSeedDefinition = {
   displayName: 'Example Client',
   payloadProfile: templateGenericProfile.profileKey,
   referencePrefix: 'EX',
+  defaultLifecycleStage: 'demo',
   defaultRoutingMode: 'sandbox',
-  allowedOrigins: ['https://example.hwaqar.me'],
+  bootstrapHostnames: ['example.hwaqar.me'],
   profile: templateGenericProfile,
 };

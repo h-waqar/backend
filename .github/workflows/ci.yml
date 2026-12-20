@@ -30,6 +30,8 @@ jobs:
       DATABASE_SSL: disable
       ADMIN_API_KEY: ci-test-admin-api-key-0123456789abcdef
       IP_HASH_SALT: ci-test-ip-hash-salt-0123456789
+      SECRETS_ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      ALLOW_LIVE_DELIVERY: "false"
 
     steps:
       - uses: actions/checkout@v4

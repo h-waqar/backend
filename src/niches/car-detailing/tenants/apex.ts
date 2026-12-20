@@ -32,8 +32,9 @@ export const apexTenant: TenantSeedDefinition = {
   displayName: 'Apex Ceramic Studio',
   payloadProfile: 'car-detailing.apex',
   referencePrefix: 'APX',
+  defaultLifecycleStage: 'demo',
   defaultRoutingMode: 'sandbox',
-  allowedOrigins: ['https://demo.v3.cardetailing.hwaqar.me'],
+  bootstrapHostnames: ['demo.v3.cardetailing.hwaqar.me'],
   profile: {
     profileKey: 'car-detailing.apex',
     description: 'Apex Ceramic Studio flagship demo lead payload.',

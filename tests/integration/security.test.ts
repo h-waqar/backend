@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { DatabaseHandle } from '../../src/db/client.js';
-import { createTestApp, type TestAppHarness } from '../helpers/app.js';
+import { createTestApp, TEST_ADMIN_ORIGIN, type TestAppHarness } from '../helpers/app.js';
 import { createTestDatabase, resetTestDatabase } from '../helpers/db.js';
 
-describe('Health, CORS, rate limiting & { ok: false, message } error contract', () => {
+describe('Health, route-split CORS, rate limiting & { ok: false, message } error contract', () => {
   let dbHandle: DatabaseHandle;
   let harness: TestAppHarness;
 
@@ -31,6 +31,37 @@ describe('Health, CORS, rate limiting & { ok: false, message } error contract', 
     const ready = await harness.app.inject({ method: 'GET', url: '/readyz' });
     expect(ready.statusCode).toBe(200);
     expect(ready.json()).toEqual({ ok: true, db: 'ok' });
+
+    await harness.app.close();
+  });
+
+  it('enforces route-split CORS: tenant origins allowed on /v1/leads but NEVER on /v1/admin/*', async () => {
+    const tenantOrigin = 'https://demo.v3.cardetailing.hwaqar.me';
+
+    const leadPreflight = await harness.app.inject({
+      method: 'OPTIONS',
+      url: '/v1/leads',
+      headers: { origin: tenantOrigin, 'access-control-request-method': 'POST' },
+    });
+    expect(leadPreflight.headers['access-control-allow-origin']).toBe(tenantOrigin);
+    expect(leadPreflight.headers['access-control-allow-credentials']).toBeUndefined();
+
+    // Tenant origin MUST NOT receive CORS access on /v1/admin/*
+    const tenantToAdmin = await harness.app.inject({
+      method: 'OPTIONS',
+      url: '/v1/admin/tenants',
+      headers: { origin: tenantOrigin, 'access-control-request-method': 'GET' },
+    });
+    expect(tenantToAdmin.headers['access-control-allow-origin']).toBeUndefined();
+
+    // First-party ADMIN_ALLOWED_ORIGINS receives CORS access on /v1/admin/*
+    const adminOriginPreflight = await harness.app.inject({
+      method: 'OPTIONS',
+      url: '/v1/admin/tenants',
+      headers: { origin: TEST_ADMIN_ORIGIN, 'access-control-request-method': 'GET' },
+    });
+    expect(adminOriginPreflight.headers['access-control-allow-origin']).toBe(TEST_ADMIN_ORIGIN);
+    expect(adminOriginPreflight.headers['access-control-allow-credentials']).toBe('true');
 
     await harness.app.close();
   });

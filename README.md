@@ -60,16 +60,24 @@ npm run dev
   { "ok": false, "message": "Human-readable message" }
   ```
 
+### Core Database Schema (5 Platform Tables + Leads Module)
+- **`niches`** (`slug` PK) — vertical catalog with code-synced metadata + ops `is_active` kill-switch
+- **`tenants`** (`id` PK, unique `slug`, FK `niche_slug`) — lifecycle (`demo | prospect | onboarding | active | paused | archived`), routing (`sandbox | live | disabled`), DB `CHECK` invariants, `clerk_org_id` (1:1 Clerk Org link), `enabled_modules`, `business_profile`
+- **`tenant_domains`** — verified HTTPS origins per tenant (feeds route-split CORS & Origin-to-tenant binding)
+- **`tenant_channels`** — write-only per-environment AES-256-GCM encrypted notification destinations (different `SECRETS_ENCRYPTION_KEY` in Prod vs. Staging + `ALLOW_LIVE_DELIVERY` kill switch so Neon branch clones can never alert live clients)
+- **`audit_logs`** — append-only mutation trail (`tenant.created`, `tenant.promoted_live`, `domain.verified`, `channel.created`, etc.)
+
 ### Admin REST API (`Authorization: Bearer <ADMIN_API_KEY>`)
-- `GET /v1/admin/niches` — List registered niches, hosts, and payload profiles
-- `GET /v1/admin/tenants` — List tenants (`?niche=&routingMode=`)
-- `GET /v1/admin/tenants/:slug` — Inspect tenant (webhook tokens masked) & lead count
-- `POST /v1/admin/tenants` — Create tenant dynamically (defaults to `sandbox`)
-- `PATCH /v1/admin/tenants/:slug` — Update origins, webhooks, or switch `sandbox` ↔ `live` ↔ `disabled`
-- `DELETE /v1/admin/tenants/:slug` — Soft-disable tenant (`routingMode = 'disabled'`)
-- `GET /v1/admin/leads` — Paginated leads (`?niche=&siteSlug=&status=&q=&from=&to=&limit=&cursor=`)
-- `GET /v1/admin/leads/:idOrRef` — Single lead + `rawPayload` + `notificationDeliveries` audit log
-- `POST /v1/admin/leads/:idOrRef/replay-notifications` — Replay notifications under active routing safety guards
+- `GET /v1/admin/niches` & `PATCH /v1/admin/niches/:slug` — Inspect niches & toggle `isActive` / `config`
+- `GET /v1/admin/tenants` & `GET /v1/admin/tenants/:slug` — List or inspect tenant (`domains`, masked `channels`, `leadCount`)
+- `POST /v1/admin/tenants` — Create tenant dynamically (always starts in `demo`/`prospect` + `sandbox`)
+- `PATCH /v1/admin/tenants/:slug` — Update lifecycle, Clerk org link, profile, modules, or `sandbox`/`disabled` routing
+- `POST /v1/admin/tenants/:slug/promote-live` — Explicit live promotion requiring `{ reason }` + verified live channel
+- `DELETE /v1/admin/tenants/:slug` — Soft-archive tenant (`archived` + `disabled`, revokes live channels)
+- `POST /v1/admin/tenants/:slug/domains` & `PATCH .../domains/:domainId` — Register, verify, set primary, or revoke HTTPS origins
+- `POST /v1/admin/tenants/:slug/channels` & `PATCH .../channels/:channelId` — Register encrypted Discord webhooks, verify, toggle, or revoke
+- `GET /v1/admin/audit-logs` — Inspect mutation audit trail (`?siteSlug=&action=&limit=`)
+- `GET /v1/admin/leads`, `GET /v1/admin/leads/:idOrRef`, `PATCH /v1/admin/leads/:idOrRef`, `POST /v1/admin/leads/:idOrRef/replay-notifications` — Lead inspection, triage, and capture-mode-safe replay
 
 ---
 

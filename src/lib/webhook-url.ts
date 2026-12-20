@@ -1,5 +1,3 @@
-import type { TenantNotificationConfig } from '../db/schema.js';
-
 const DISCORD_WEBHOOK_HOSTS = new Set(['discord.com', 'discordapp.com']);
 const DISCORD_WEBHOOK_PATH_REGEX = /^\/api\/webhooks\/(\d{10,22})\/([A-Za-z0-9_-]{16,128})$/;
 
@@ -49,28 +47,4 @@ export function maskDiscordWebhookUrl(rawUrl: string | null | undefined): string
   const parsed = parseDiscordWebhookUrl(rawUrl);
   if (!parsed) return 'discord:webhook/invalid';
   return parsed.maskedLabel;
-}
-
-export interface MaskedNotificationConfig {
-  discord: {
-    liveConfigured: boolean;
-    liveDestination: string | null;
-    sandboxConfigured: boolean;
-    sandboxDestination: string | null;
-  };
-}
-
-export function maskTenantNotificationConfig(
-  config: TenantNotificationConfig | null | undefined,
-): MaskedNotificationConfig {
-  const live = config?.discord?.liveWebhookUrl ?? null;
-  const sandbox = config?.discord?.sandboxWebhookUrl ?? null;
-  return {
-    discord: {
-      liveConfigured: Boolean(live),
-      liveDestination: maskDiscordWebhookUrl(live),
-      sandboxConfigured: Boolean(sandbox),
-      sandboxDestination: maskDiscordWebhookUrl(sandbox),
-    },
-  };
 }

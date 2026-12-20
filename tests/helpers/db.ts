@@ -7,7 +7,7 @@ import {
   type DatabaseSslMode,
 } from '../../src/db/client.js';
 import { runMigrations } from '../../src/db/migrate.js';
-import { seedTenants } from '../../src/db/seed.js';
+import { seedCatalog } from '../../src/db/seed.js';
 
 loadDotenv({ path: '.env.local' });
 loadDotenv({ path: '.env' });
@@ -45,7 +45,7 @@ export async function createTestDatabase(): Promise<DatabaseHandle> {
 
 export async function resetTestDatabase(db: AppDatabase): Promise<void> {
   await db.execute(
-    sql`TRUNCATE TABLE notification_deliveries, leads, tenants RESTART IDENTITY CASCADE`,
+    sql`TRUNCATE TABLE notification_deliveries, leads, audit_logs, tenant_channels, tenant_domains, tenants, niches RESTART IDENTITY CASCADE`,
   );
-  await seedTenants(db);
+  await seedCatalog(db);
 }
