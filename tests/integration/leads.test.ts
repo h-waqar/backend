@@ -97,7 +97,7 @@ describe('POST /v1/leads & /v1/:niche/leads integration', () => {
         method: 'POST',
         url: '/v1/leads',
         headers: {
-          host: 'api.cardetailing.hwaqar.me',
+          host: 'cardetailing-api.hwaqar.dev',
           origin: item.origin,
           'content-type': 'application/json',
         },
@@ -141,7 +141,7 @@ describe('POST /v1/leads & /v1/:niche/leads integration', () => {
     const okRes = await harness.app.inject({
       method: 'POST',
       url: '/v1/car-detailing/leads',
-      headers: { host: 'api.hwaqar.me', 'content-type': 'application/json' },
+      headers: { host: 'api.hwaqar.dev', 'content-type': 'application/json' },
       payload: {
         siteSlug: 'gwerkz',
         customer: { name: 'Noah', contact: '555-0111' },
@@ -154,7 +154,7 @@ describe('POST /v1/leads & /v1/:niche/leads integration', () => {
     const unknownNicheRes = await harness.app.inject({
       method: 'POST',
       url: '/v1/roofing/leads',
-      headers: { host: 'api.hwaqar.me', 'content-type': 'application/json' },
+      headers: { host: 'api.hwaqar.dev', 'content-type': 'application/json' },
       payload: {
         siteSlug: 'gwerkz',
         customer: { name: 'Noah', contact: '555-0111' },

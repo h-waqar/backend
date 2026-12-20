@@ -47,7 +47,7 @@ npm run dev
 ### Public & Health
 - `GET /healthz` — Liveness probe (no DB call)
 - `GET /readyz` — Readiness probe (`SELECT 1` against Postgres)
-- `POST /v1/leads` — Universal lead capture endpoint (enforces niche boundary when called via niche host like `api.cardetailing.hwaqar.me`)
+- `POST /v1/leads` — Universal lead capture endpoint (enforces niche boundary when called via niche host like `cardetailing-api.hwaqar.dev`)
 - `POST /v1/:niche/leads` — Explicit niche-scoped lead capture endpoint (e.g., `/v1/car-detailing/leads`)
 
 **Response Contract:**
@@ -73,30 +73,24 @@ npm run dev
 
 ---
 
-## Heroku Deployment (Option A Bundle: `Basic` Prod + `Eco` Staging + Neon Free)
+## Heroku Pipeline Deployment (Option A: `Basic` Prod + `Eco` Staging + Neon Free)
 
-1. Create the Heroku app and configure a `Basic` ($7/mo) always-on web dyno:
-   ```bash
-   heroku create <prod-app-name> --region us
-   heroku ps:type web=basic -a <prod-app-name>
-   ```
-2. Set production Config Vars (using Neon `production` branch pooled + direct URLs):
-   ```bash
-   heroku config:set -a <prod-app-name> \
-     NODE_ENV=production \
-     DATABASE_URL="<neon-pooled-uri>" \
-     DATABASE_URL_UNPOOLED="<neon-direct-uri>" \
-     DATABASE_SSL=require \
-     ADMIN_API_KEY="$(openssl rand -hex 32)" \
-     IP_HASH_SALT="$(openssl rand -hex 24)" \
-     TRUST_PROXY_HOPS=1 \
-     DISCORD_SANDBOX_WEBHOOK_URL="<your-internal-dev-discord-webhook>"
-   ```
-   *(If Cloudflare proxy orange-cloud is enabled in front of Heroku, set `TRUST_PROXY_HOPS=2`.)*
-3. Attach custom domains and enable free Heroku ACM TLS:
-   ```bash
-   heroku domains:add api.hwaqar.me -a <prod-app-name>
-   heroku domains:add api.cardetailing.hwaqar.me -a <prod-app-name>
-   heroku certs:auto:enable -a <prod-app-name>
-   ```
-4. Deploy `main` (via Heroku GitHub integration or `git push heroku main`). The `Procfile` `release:` phase automatically runs `dist/db/migrate.js` (over `DATABASE_URL_UNPOOLED`) and idempotent `dist/db/seed.js` before traffic switches.
+- **Production (`hwaqar-api-prod`):** Heroku `Basic` dyno ($7/mo, always-on) + Neon `production` branch ($0) → `https://api.hwaqar.dev` (plus optional `https://cardetailing-api.hwaqar.dev`).
+- **Staging (`hwaqar-api-staging`):** Heroku `Eco` dyno pool ($5/mo, sleeps after 30m) + Neon `staging` branch ($0) → `https://staging-api.hwaqar.dev`.
+- **Total:** **$12 / $13** GitHub Student Developer Pack Heroku credit ($0 out of pocket).
+
+### Pipeline Flow
+1. Merge PR to `main` → GitHub Actions `CI/verify` runs and passes.
+2. Heroku auto-deploys `main` to **Staging** (`release:` runs `dist/db/migrate.js && dist/db/seed.js` over `DATABASE_URL_UNPOOLED`).
+3. Smoke-test Staging in `sandbox` mode, then promote the exact tested slug to **Production** (`heroku pipelines:promote -a hwaqar-api-staging` or Heroku Dashboard).
+
+### Remote Shell Access (From Any Laptop)
+Heroku dynos are ephemeral containers (no static SSH IP). Use the Heroku CLI with Heroku Exec enabled:
+```bash
+heroku ps:exec -a hwaqar-api-prod      # Interactive shell inside the running dyno
+heroku run bash -a hwaqar-api-prod     # One-off dyno with prod Config Vars
+heroku logs --tail -a hwaqar-api-prod  # Live Pino JSON logs
+```
+
+### DNS & TLS (Cloudflare DNS-Only Gray Cloud + Heroku ACM)
+Attach custom domains (`heroku domains:add api.hwaqar.dev -a hwaqar-api-prod`, `heroku domains:add staging-api.hwaqar.dev -a hwaqar-api-staging`), enable ACM (`heroku certs:auto:enable`), add the CNAME targets in Cloudflare as **DNS-only (Gray Cloud)**, and keep `TRUST_PROXY_HOPS=1`.

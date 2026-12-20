@@ -11,7 +11,7 @@ const carDetailingTenants = [apexTenant, gwerkzTenant, detailDoctorTenant, dgnTe
 export const carDetailingNiche: NicheDefinition = {
   slug: 'car-detailing',
   displayName: 'Car Detailing',
-  hosts: ['api.cardetailing.hwaqar.me'],
+  hosts: ['cardetailing-api.hwaqar.dev', 'api.cardetailing.hwaqar.me'],
   defaultPayloadProfile: genericDetailingProfile.profileKey,
   profiles: [genericDetailingProfile, ...carDetailingTenants.map((t) => t.profile)],
   tenants: carDetailingTenants,

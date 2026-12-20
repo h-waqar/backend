@@ -10,7 +10,7 @@ import { exampleTenant } from './tenants/example.js';
 export const templateNiche: NicheDefinition = {
   slug: 'example-niche',
   displayName: 'Example Niche',
-  hosts: ['api.example.hwaqar.me'],
+  hosts: ['example-api.hwaqar.dev'],
   defaultPayloadProfile: templateGenericProfile.profileKey,
   profiles: [templateGenericProfile],
   tenants: [exampleTenant],
