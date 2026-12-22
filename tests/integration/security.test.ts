@@ -23,10 +23,18 @@ describe('Health, route-split CORS, rate limiting & { ok: false, message } error
     });
   });
 
-  it('serves /healthz and /readyz cleanly', async () => {
+  it('serves /health, /healthz, and /readyz cleanly', async () => {
+    const healthAlias = await harness.app.inject({ method: 'GET', url: '/health' });
+    expect(healthAlias.statusCode).toBe(200);
+    expect(healthAlias.json()).toMatchObject({
+      ok: true,
+      status: 'ok',
+      service: 'hwaqar-backend',
+    });
+
     const health = await harness.app.inject({ method: 'GET', url: '/healthz' });
     expect(health.statusCode).toBe(200);
-    expect(health.json()).toMatchObject({ ok: true, status: 'ok' });
+    expect(health.json()).toMatchObject({ ok: true, status: 'ok', service: 'hwaqar-backend' });
 
     const ready = await harness.app.inject({ method: 'GET', url: '/readyz' });
     expect(ready.statusCode).toBe(200);
