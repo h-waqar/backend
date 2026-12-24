@@ -33,6 +33,7 @@ const booleanFlagSchema = z
 
 const rawEnvSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+  APP_ENV: z.enum(['development', 'test', 'staging', 'production']).optional(),
   HOST: z.string().trim().min(1).default('0.0.0.0'),
   PORT: z.coerce.number().int().min(1).max(65535).default(3001),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).optional(),
@@ -62,6 +63,7 @@ const rawEnvSchema = z.object({
 
 export interface AppEnv {
   nodeEnv: 'development' | 'test' | 'production';
+  appEnv: 'development' | 'test' | 'staging' | 'production';
   host: string;
   port: number;
   logLevel: 'fatal' | 'error' | 'warn' | 'info' | 'debug' | 'trace' | 'silent';
@@ -191,6 +193,7 @@ export function parseEnv(source: NodeJS.ProcessEnv): AppEnv {
 
   return {
     nodeEnv: raw.NODE_ENV,
+    appEnv: raw.APP_ENV ?? raw.NODE_ENV,
     host: raw.HOST,
     port: raw.PORT,
     logLevel: raw.LOG_LEVEL ?? defaultLogLevel,

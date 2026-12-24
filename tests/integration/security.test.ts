@@ -23,24 +23,88 @@ describe('Health, route-split CORS, rate limiting & { ok: false, message } error
     });
   });
 
-  it('serves /health, /healthz, and /readyz cleanly', async () => {
-    const healthAlias = await harness.app.inject({ method: 'GET', url: '/health' });
-    expect(healthAlias.statusCode).toBe(200);
-    expect(healthAlias.json()).toMatchObject({
+  it('serves /health (all services), /healthz, and /readyz cleanly', async () => {
+    const health = await harness.app.inject({ method: 'GET', url: '/health' });
+    expect(health.statusCode).toBe(200);
+    expect(health.json()).toMatchObject({
       ok: true,
       status: 'ok',
       service: 'hwaqar-backend',
+      environment: 'test',
+      services: {
+        api: {
+          status: 'ok',
+          runtime: 'fastify',
+        },
+        database: {
+          status: 'ok',
+          latencyMs: expect.any(Number),
+        },
+        tenants: {
+          status: 'ok',
+          registryNiches: 1,
+          schemaReady: true,
+        },
+        cors: {
+          status: 'ok',
+          allowlistReady: true,
+        },
+        encryption: {
+          status: 'ok',
+          algorithm: 'aes-256-gcm',
+          keyVersion: 1,
+        },
+        notifications: {
+          status: 'ok',
+          liveDeliveryEnabled: true,
+          sandboxWebhookConfigured: true,
+          auditWebhookConfigured: false,
+        },
+      },
     });
 
-    const health = await harness.app.inject({ method: 'GET', url: '/healthz' });
-    expect(health.statusCode).toBe(200);
-    expect(health.json()).toMatchObject({ ok: true, status: 'ok', service: 'hwaqar-backend' });
+    const healthz = await harness.app.inject({ method: 'GET', url: '/healthz' });
+    expect(healthz.statusCode).toBe(200);
+    expect(healthz.json()).toMatchObject({
+      ok: true,
+      status: 'ok',
+      service: 'hwaqar-backend',
+      environment: 'test',
+    });
 
     const ready = await harness.app.inject({ method: 'GET', url: '/readyz' });
     expect(ready.statusCode).toBe(200);
     expect(ready.json()).toEqual({ ok: true, db: 'ok' });
 
     await harness.app.close();
+  });
+
+  it('returns 503 with { ok: false, message } on /health when database is unreachable', async () => {
+    const failingDb = {
+      execute: async () => {
+        throw new Error('simulated connection refused');
+      },
+    } as unknown as DatabaseHandle['db'];
+    const degradedHarness = await createTestApp(failingDb, { appEnv: 'staging' });
+
+    const res = await degradedHarness.app.inject({ method: 'GET', url: '/health' });
+    expect(res.statusCode).toBe(503);
+    expect(res.json()).toMatchObject({
+      ok: false,
+      status: 'degraded',
+      message: 'One or more critical services are unavailable.',
+      environment: 'staging',
+      services: {
+        api: { status: 'ok' },
+        database: { status: 'down' },
+        tenants: { status: 'down', schemaReady: false },
+        cors: { status: 'down', allowlistReady: false },
+        encryption: { status: 'ok', keyVersion: 1 },
+        notifications: { status: 'ok' },
+      },
+    });
+
+    await degradedHarness.app.close();
   });
 
   it('enforces route-split CORS: tenant origins allowed on /v1/leads but NEVER on /v1/admin/*', async () => {

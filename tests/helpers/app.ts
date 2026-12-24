@@ -50,6 +50,7 @@ export async function createTestApp(
 
   const env: AppEnv = {
     nodeEnv: 'test',
+    appEnv: 'test',
     host: '127.0.0.1',
     port: 0,
     logLevel: 'silent',

@@ -182,7 +182,7 @@ export async function buildApp(options: BuildAppOptions): Promise<AppContext> {
 
   const ingestion = new LeadIngestionService(db, dispatcher, originCache, app.log, env.ipHashSalt);
 
-  registerHealthRoutes(app, db, env);
+  registerHealthRoutes(app, { db, env, originCache });
   registerLeadRoutes(app, { ingestion, env });
   registerAdminRoutes(app, { db, env, originCache, dispatcher });
 
