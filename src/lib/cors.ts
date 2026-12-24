@@ -38,6 +38,14 @@ export class OriginAllowlistCache {
   }
 
   /**
+   * Verifies that the verified-domain allowlist can be loaded from Postgres.
+   */
+  async verifyReady(): Promise<boolean> {
+    await this.getState();
+    return true;
+  }
+
+  /**
    * Public lead-capture routes allow verified tenant origins + non-prod extra origins.
    * Requests without an Origin header (curl, server-to-server, healthchecks) pass CORS.
    */
