@@ -11,7 +11,7 @@ async function start(): Promise<void> {
     max: 10,
   });
 
-  const { app, dispatcher } = await buildApp({
+  const { app } = await buildApp({
     env,
     db: database.db,
   });
@@ -24,7 +24,6 @@ async function start(): Promise<void> {
 
     try {
       await app.close();
-      await dispatcher.drain(5_000);
       await database.close();
       process.exit(0);
     } catch (err) {
@@ -37,7 +36,10 @@ async function start(): Promise<void> {
   process.on('SIGINT', () => void shutdown('SIGINT'));
 
   await app.listen({ host: env.host, port: env.port });
-  app.log.info({ host: env.host, port: env.port, env: env.nodeEnv }, 'Lead Capture API listening');
+  app.log.info(
+    { host: env.host, port: env.port, nodeEnv: env.nodeEnv, appEnv: env.appEnv },
+    'Multi-site backend listening',
+  );
 }
 
 start().catch((err) => {

@@ -1,30 +1,18 @@
-import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
 import rateLimit from '@fastify/rate-limit';
 import Fastify, { type FastifyError, type FastifyInstance } from 'fastify';
 import type { AppDatabase } from './db/client.js';
-import { OriginAllowlistCache } from './lib/cors.js';
 import type { AppEnv } from './lib/env.js';
 import { buildLoggerOptions } from './lib/logger.js';
-import { registerAdminRoutes } from './routes/admin.js';
 import { registerHealthRoutes } from './routes/health.js';
-import { registerLeadRoutes } from './routes/leads.js';
-import { LeadIngestionService } from './services/lead-ingestion.js';
-import { NotificationDispatcher, type FetchLike } from './services/notification-dispatcher.js';
 
 export interface BuildAppOptions {
   env: AppEnv;
-  db: AppDatabase;
-  fetchImpl?: FetchLike;
-  notificationTimeoutMs?: number;
-  notificationRetryDelayMs?: number;
-  corsCacheTtlMs?: number;
+  db: Pick<AppDatabase, 'execute'>;
 }
 
 export interface AppContext {
   app: FastifyInstance;
-  dispatcher: NotificationDispatcher;
-  originCache: OriginAllowlistCache;
 }
 
 export async function buildApp(options: BuildAppOptions): Promise<AppContext> {
@@ -41,50 +29,12 @@ export async function buildApp(options: BuildAppOptions): Promise<AppContext> {
 
   if (env.usedDevSecretFallback && env.nodeEnv === 'development') {
     app.log.warn(
-      'Using development fallback secrets (ADMIN_API_KEY / IP_HASH_SALT / SECRETS_ENCRYPTION_KEY). Set real per-environment secrets in Heroku Config Vars.',
+      'Using development fallback secrets (ADMIN_API_KEY / HEALTH_READY_TOKEN / IP_HASH_SALT). Set real per-environment secrets in Heroku Config Vars.',
     );
   }
 
-  const originCache = new OriginAllowlistCache({
-    db,
-    extraPublicOrigins: env.extraAllowedOrigins,
-    adminAllowedOrigins: env.adminAllowedOrigins,
-    allowHttpOrigins: env.nodeEnv !== 'production',
-    ttlMs: options.corsCacheTtlMs ?? 30_000,
-  });
-
   await app.register(helmet, {
     contentSecurityPolicy: false,
-    crossOriginResourcePolicy: { policy: 'cross-origin' },
-  });
-
-  // Route-split CORS:
-  // - /v1/admin/* allows ONLY explicit first-party ADMIN_ALLOWED_ORIGINS (never client origins)
-  // - Public endpoints allow verified tenant_domains origins (+ non-prod localhost), credentials: false
-  await app.register(cors, {
-    delegator: (req, callback) => {
-      const url = req.url ?? '';
-      if (url.startsWith('/v1/admin')) {
-        callback(null, {
-          origin: (origin: string | undefined, cb: (err: Error | null, allow: boolean) => void) => {
-            cb(null, originCache.isAdminOriginAllowed(origin));
-          },
-          methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
-          allowedHeaders: ['Content-Type', 'Accept', 'Authorization'],
-          credentials: true,
-          maxAge: 600,
-        });
-        return;
-      }
-
-      callback(null, {
-        origin: async (origin: string | undefined) => originCache.isPublicLeadOriginAllowed(origin),
-        methods: ['GET', 'POST', 'OPTIONS'],
-        allowedHeaders: ['Content-Type', 'Accept'],
-        credentials: false,
-        maxAge: 600,
-      });
-    },
   });
 
   await app.register(rateLimit, {
@@ -98,9 +48,8 @@ export async function buildApp(options: BuildAppOptions): Promise<AppContext> {
     },
   });
 
-  // Allow empty body with Content-Type: application/json (common on DELETE &
-  // parameterless POST replay endpoints) while delegating non-empty JSON to
-  // Fastify's secure parser (prototype-pollution protected).
+  // Allow empty body with Content-Type: application/json while delegating non-empty JSON
+  // to Fastify's secure parser (prototype-pollution protected).
   const defaultJsonParser = app.getDefaultJsonParser('error', 'error');
   app.addContentTypeParser('application/json', { parseAs: 'string' }, (req, body, done) => {
     const raw = typeof body === 'string' ? body : body.toString('utf8');
@@ -111,8 +60,7 @@ export async function buildApp(options: BuildAppOptions): Promise<AppContext> {
     defaultJsonParser(req, raw, done);
   });
 
-  // Global error handler guarantees `{ ok: false, message }` on every 4xx/5xx
-  // (critical for `apex`, whose frontend error banner reads only `json.message`).
+  // Global handlers guarantee `{ ok: false, message }` on every 4xx/5xx response.
   app.setNotFoundHandler((_request, reply) => {
     return reply.code(404).send({
       ok: false,
@@ -139,7 +87,8 @@ export async function buildApp(options: BuildAppOptions): Promise<AppContext> {
 
     if (
       err.code === 'FST_ERR_CTP_INVALID_JSON_BODY' ||
-      err.code === 'FST_ERR_CTP_EMPTY_JSON_BODY'
+      err.code === 'FST_ERR_CTP_EMPTY_JSON_BODY' ||
+      (statusCode === 400 && err instanceof SyntaxError)
     ) {
       return reply.code(400).send({
         ok: false,
@@ -168,23 +117,12 @@ export async function buildApp(options: BuildAppOptions): Promise<AppContext> {
     });
   });
 
-  const dispatcher = new NotificationDispatcher({
-    db,
-    logger: app.log,
-    secretsKeyring: env.secretsKeyring,
-    allowLiveDelivery: env.allowLiveDelivery,
-    defaultSandboxWebhookUrl: env.discordSandboxWebhookUrl,
-    internalAuditWebhookUrl: env.discordInternalAuditWebhookUrl,
-    fetchImpl: options.fetchImpl,
-    requestTimeoutMs: options.notificationTimeoutMs,
-    retryDelayMs: options.notificationRetryDelayMs,
-  });
+  // Health endpoints are mounted on the root Fastify instance with ZERO @fastify/cors
+  // so GET /health stays fast, public, DB-free, and unaffected by CORS allowlist lookups.
+  registerHealthRoutes(app, { db, env });
 
-  const ingestion = new LeadIngestionService(db, dispatcher, originCache, app.log, env.ipHashSalt);
+  // Step 2 will mount `/v1` modules (starting with `src/modules/forms/`) inside an
+  // encapsulated Fastify child plugin where `@fastify/cors` is scoped strictly to `/v1/*`.
 
-  registerHealthRoutes(app, { db, env, originCache });
-  registerLeadRoutes(app, { ingestion, env });
-  registerAdminRoutes(app, { db, env, originCache, dispatcher });
-
-  return { app, dispatcher, originCache };
+  return { app };
 }
