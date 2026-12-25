@@ -17,6 +17,7 @@ import {
   formSubmissionBodySchema,
   idempotencyKeyHeaderSchema,
   siteSlugParamSchema,
+  type FormSubmissionBody,
 } from './schemas.js';
 import type { TurnstileVerifier } from './turnstile.js';
 
@@ -140,6 +141,28 @@ function sanitizeUserAgent(raw: string | string[] | undefined): string | null {
   const cleaned = raw.replace(/\0/g, '').trim();
   if (cleaned.length === 0) return null;
   return cleaned.slice(0, 512);
+}
+
+/**
+ * Computes the canonical SHA-256 fingerprint used by sliding-window deduplication
+ * (combined with `site_id`, `form_type`, and `created_at >= now() - SUBMISSION_DEDUP_WINDOW_MS`).
+ * Always includes required `customerName` and `customerContact` so two different people
+ * are never merged even when optional `customerEmail`, `notes`, `sourceUrl`, and `payload` are empty.
+ */
+export function computeSubmissionPayloadFingerprint(
+  submission: Pick<
+    FormSubmissionBody,
+    'customerName' | 'customerContact' | 'customerEmail' | 'notes' | 'sourceUrl' | 'payload'
+  >,
+): string {
+  return hashRequestPayload({
+    customerName: submission.customerName.toLowerCase(),
+    customerContact: submission.customerContact.toLowerCase(),
+    customerEmail: submission.customerEmail?.toLowerCase() ?? null,
+    notes: submission.notes ?? null,
+    sourceUrl: submission.sourceUrl ?? null,
+    payload: submission.payload,
+  });
 }
 
 /**
@@ -307,14 +330,7 @@ export function createFormSubmissionHandler(
     }
 
     // 7. Single Postgres transaction: submissions + notification_outbox
-    const payloadFingerprint = hashRequestPayload({
-      customerName: submissionData.customerName.toLowerCase(),
-      customerContact: submissionData.customerContact.toLowerCase(),
-      customerEmail: submissionData.customerEmail?.toLowerCase() ?? null,
-      notes: submissionData.notes ?? null,
-      sourceUrl: submissionData.sourceUrl ?? null,
-      payload: submissionData.payload,
-    });
+    const payloadFingerprint = computeSubmissionPayloadFingerprint(submissionData);
     const clientIpHash = hashClientIp(input.clientIp, env.ipHashSalt);
     const userAgent = sanitizeUserAgent(input.userAgentHeader);
     const currentNow = now();

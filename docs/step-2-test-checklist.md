@@ -23,7 +23,7 @@ Captured from the archived legacy test suite (`archive/lead-capture-v1`: `tests/
 - [x] **Idempotency key conflict (`409`):** Reusing `(site_id, idempotency_key)` with a different `request_hash` returns `409 { ok: false, message }`.
 - [x] **Idempotency BEFORE Turnstile:** Replaying an already-accepted `Idempotency-Key` succeeds (`200`) without re-redeeming a single-use Turnstile token (rate-limited first; replay body contains zero PII).
 - [x] **Concurrent duplicate race:** Simultaneous identical submits hit `UNIQUE (site_id, idempotency_key)` (`23505`) and resolve cleanly to the single original `referenceId`.
-- [x] **Optional sliding-window fallback (if enabled):** Covers `notes`, `customer_email`, and `source_url` (unlike legacy 5-min fixed buckets that dropped edits and duplicated across `:00/:05` boundaries).
+- [x] **Optional sliding-window fallback (if enabled):** Keys on `(site_id, form_type, payload_fingerprint, created_at >= now - window)` where `payload_fingerprint` hashes `customer_name`, `customer_contact`, `customer_email`, `notes`, `source_url`, and `payload` (so two different people are never merged even when `customer_email` and `notes` are empty, and unlike legacy 5-min fixed buckets it never drops edits or duplicates across `:00/:05` boundaries).
 
 ## 4. Demo Containment, Live Guards & Abuse Protection
 - [x] **DB CHECK blocks invalid live promotion:** Raw SQL `UPDATE sites SET mode = 'live'` without `notification_email` or `live_enabled_at` fails with PG `23514`.

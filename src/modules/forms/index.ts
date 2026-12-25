@@ -42,6 +42,7 @@ export {
 } from './outbox-worker.js';
 
 export {
+  computeSubmissionPayloadFingerprint,
   createFormSubmissionHandler,
   type CreateFormSubmissionHandlerOptions,
   type FormSubmissionErrorBody,

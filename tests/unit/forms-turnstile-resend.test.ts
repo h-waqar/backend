@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { computeSubmissionPayloadFingerprint } from '../../src/modules/forms/ingestion.js';
 import {
   RESEND_API_URL,
   createResendClient,
@@ -188,6 +189,63 @@ describe('forms schemas and email hygiene', () => {
           `Expected idempotency key "${invalidKey}" to be rejected`,
         ).toBe(false);
       }
+    });
+  });
+
+  describe('computeSubmissionPayloadFingerprint', () => {
+    it('produces distinct fingerprints for two different people even when customerEmail, notes, sourceUrl, and payload are empty or omitted', () => {
+      const personA = formSubmissionBodySchema.parse({
+        customerName: 'Alex Rivera',
+        customerContact: '+1-555-0101',
+        customerEmail: '',
+        notes: '',
+        sourceUrl: '',
+        payload: {},
+        turnstileToken: 'tok-a',
+      });
+      const personB = formSubmissionBodySchema.parse({
+        customerName: 'Jordan Lee',
+        customerContact: '+1-555-0102',
+        customerEmail: '',
+        notes: '',
+        sourceUrl: '',
+        payload: {},
+        turnstileToken: 'tok-b',
+      });
+      const sameNameDifferentContact = formSubmissionBodySchema.parse({
+        customerName: 'Alex Rivera',
+        customerContact: '+1-555-0199',
+        turnstileToken: 'tok-c',
+      });
+      const differentNameSameContact = formSubmissionBodySchema.parse({
+        customerName: 'Sam Patel',
+        customerContact: '+1-555-0101',
+        customerEmail: null,
+        notes: null,
+        sourceUrl: null,
+        turnstileToken: 'tok-d',
+      });
+      const samePersonDifferentPayload = formSubmissionBodySchema.parse({
+        customerName: 'Alex Rivera',
+        customerContact: '+1-555-0101',
+        payload: { service: 'Interior Detail' },
+        turnstileToken: 'tok-e',
+      });
+      const samePersonRetry = formSubmissionBodySchema.parse({
+        customerName: '  alex rivera  ',
+        customerContact: ' +1-555-0101 ',
+        turnstileToken: 'tok-retry',
+      });
+
+      const fpA = computeSubmissionPayloadFingerprint(personA);
+      const fpB = computeSubmissionPayloadFingerprint(personB);
+      const fpSameName = computeSubmissionPayloadFingerprint(sameNameDifferentContact);
+      const fpSameContact = computeSubmissionPayloadFingerprint(differentNameSameContact);
+      const fpDiffPayload = computeSubmissionPayloadFingerprint(samePersonDifferentPayload);
+      const fpRetry = computeSubmissionPayloadFingerprint(samePersonRetry);
+
+      expect(new Set([fpA, fpB, fpSameName, fpSameContact, fpDiffPayload]).size).toBe(5);
+      expect(fpRetry).toBe(fpA);
     });
   });
 });

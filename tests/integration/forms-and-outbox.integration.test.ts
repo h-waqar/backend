@@ -1513,6 +1513,183 @@ describe.skipIf(!TEST_DATABASE_URL)(
         expect(subRows).toHaveLength(4);
         expect(outboxRows).toHaveLength(4);
       });
+
+      it('never merges two different people within the sliding dedup window when customerEmail and notes are empty or omitted', async () => {
+        const suffix = uniqueSuffix();
+        const origin = `https://dedup-people-${suffix}.example.test`;
+        const { site } = await createSiteFixture({
+          slug: `dedup-ppl-${suffix}`,
+          name: 'Distinct People Dedup Site',
+          referencePrefix: makePrefix('P', suffix),
+          origin,
+          recipients: [{ email: `qa-dedup-ppl-${suffix}@example.test` }],
+        });
+
+        const { verifier } = makeTurnstileMock();
+        const { client: resend } = makeResendMock();
+        const { app } = await mountApp({
+          env: makeTestEnv({
+            SUBMISSION_DEDUP_WINDOW_MS: '60000',
+            RATE_LIMIT_PUBLIC_MAX: '50',
+          }),
+          turnstile: verifier,
+          resend,
+          outboxWorker: makeNoopWorker(),
+        });
+
+        // Person A: empty customerEmail, notes, sourceUrl, and payload
+        const rPersonA = await app.inject({
+          method: 'POST',
+          url: `/v1/forms/${site.slug}/submissions`,
+          headers: {
+            origin,
+            'content-type': 'application/json',
+            'idempotency-key': `idem-ppl-a-${suffix}`,
+          },
+          payload: {
+            customerName: 'Alex Rivera',
+            customerContact: '+1-555-0101',
+            customerEmail: '',
+            notes: '',
+            sourceUrl: '',
+            payload: {},
+            turnstileToken: 'tok-person-a',
+          },
+        });
+        expect(rPersonA.statusCode).toBe(200);
+        const refA = rPersonA.json<{ ok: true; referenceId: string }>().referenceId;
+
+        // Person B: completely different person, also empty email & notes -> MUST NOT merge
+        const rPersonB = await app.inject({
+          method: 'POST',
+          url: `/v1/forms/${site.slug}/submissions`,
+          headers: {
+            origin,
+            'content-type': 'application/json',
+            'idempotency-key': `idem-ppl-b-${suffix}`,
+          },
+          payload: {
+            customerName: 'Jordan Lee',
+            customerContact: '+1-555-0102',
+            customerEmail: '',
+            notes: '',
+            sourceUrl: '',
+            payload: {},
+            turnstileToken: 'tok-person-b',
+          },
+        });
+        expect(rPersonB.statusCode).toBe(200);
+        const refB = rPersonB.json<{ ok: true; referenceId: string }>().referenceId;
+
+        // Person C: same customerName as Person A, different customerContact, email/notes omitted -> MUST NOT merge
+        const rPersonC = await app.inject({
+          method: 'POST',
+          url: `/v1/forms/${site.slug}/submissions`,
+          headers: {
+            origin,
+            'content-type': 'application/json',
+            'idempotency-key': `idem-ppl-c-${suffix}`,
+          },
+          payload: {
+            customerName: 'Alex Rivera',
+            customerContact: '+1-555-0199',
+            turnstileToken: 'tok-person-c',
+          },
+        });
+        expect(rPersonC.statusCode).toBe(200);
+        const refC = rPersonC.json<{ ok: true; referenceId: string }>().referenceId;
+
+        // Person D: different customerName, same customerContact as Person A (e.g. shared line), null email/notes -> MUST NOT merge
+        const rPersonD = await app.inject({
+          method: 'POST',
+          url: `/v1/forms/${site.slug}/submissions`,
+          headers: {
+            origin,
+            'content-type': 'application/json',
+            'idempotency-key': `idem-ppl-d-${suffix}`,
+          },
+          payload: {
+            customerName: 'Sam Patel',
+            customerContact: '+1-555-0101',
+            customerEmail: null,
+            notes: null,
+            sourceUrl: null,
+            payload: {},
+            turnstileToken: 'tok-person-d',
+          },
+        });
+        expect(rPersonD.statusCode).toBe(200);
+        const refD = rPersonD.json<{ ok: true; referenceId: string }>().referenceId;
+
+        // Person E: same name & contact as Person A, empty email/notes, different payload -> MUST NOT merge
+        const rPersonE = await app.inject({
+          method: 'POST',
+          url: `/v1/forms/${site.slug}/submissions`,
+          headers: {
+            origin,
+            'content-type': 'application/json',
+            'idempotency-key': `idem-ppl-e-${suffix}`,
+          },
+          payload: {
+            customerName: 'Alex Rivera',
+            customerContact: '+1-555-0101',
+            payload: { service: 'Interior Detail' },
+            turnstileToken: 'tok-person-e',
+          },
+        });
+        expect(rPersonE.statusCode).toBe(200);
+        const refE = rPersonE.json<{ ok: true; referenceId: string }>().referenceId;
+
+        // Person F: same name & contact as Person A, empty email/notes, different formType -> MUST NOT merge
+        const rPersonF = await app.inject({
+          method: 'POST',
+          url: `/v1/forms/${site.slug}/submissions`,
+          headers: {
+            origin,
+            'content-type': 'application/json',
+            'idempotency-key': `idem-ppl-f-${suffix}`,
+          },
+          payload: {
+            formType: 'quote',
+            customerName: 'Alex Rivera',
+            customerContact: '+1-555-0101',
+            turnstileToken: 'tok-person-f',
+          },
+        });
+        expect(rPersonF.statusCode).toBe(200);
+        const refF = rPersonF.json<{ ok: true; referenceId: string }>().referenceId;
+
+        // Genuine retry by Person A (different casing, omitted optional fields, new Idempotency-Key) -> SHOULD deduplicate to refA
+        const rPersonARetry = await app.inject({
+          method: 'POST',
+          url: `/v1/forms/${site.slug}/submissions`,
+          headers: {
+            origin,
+            'content-type': 'application/json',
+            'idempotency-key': `idem-ppl-a-retry-${suffix}`,
+          },
+          payload: {
+            customerName: 'alex rivera',
+            customerContact: '+1-555-0101',
+            turnstileToken: 'tok-person-a-retry',
+          },
+        });
+        expect(rPersonARetry.statusCode).toBe(200);
+        expect(rPersonARetry.json<{ ok: true; referenceId: string }>().referenceId).toBe(refA);
+
+        expect(new Set([refA, refB, refC, refD, refE, refF]).size).toBe(6);
+
+        const subRows = await handle.db
+          .select()
+          .from(submissions)
+          .where(eq(submissions.siteId, site.id));
+        const outboxRows = await handle.db
+          .select()
+          .from(notificationOutbox)
+          .where(eq(notificationOutbox.siteId, site.id));
+        expect(subRows).toHaveLength(6);
+        expect(outboxRows).toHaveLength(6);
+      });
     });
 
     // -----------------------------------------------------------------------
