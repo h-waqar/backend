@@ -119,7 +119,7 @@ For the full staging-first cutover checklist, pre-deploy `TRUST_PROXY_HOPS` prox
   - Published/placeholder dev secrets, Cloudflare test secrets, low-entropy secrets, pairwise reused secrets across `ADMIN_API_KEY`/`HEALTH_READY_TOKEN`/`IP_HASH_SALT`/`RESEND_API_KEY`/`TURNSTILE_SECRET_KEY`, and `EXTRA_ALLOWED_ORIGINS` are rejected at startup outside local `development` and `test`.
 - **Seeding Demo Sites on Heroku:**
   ```bash
-  heroku run -a <app> -- env DEMO_RECIPIENT_EMAIL='<internal-demo-email>' node dist/db/seed.js
+  heroku run -a <app> -e "DEMO_RECIPIENT_EMAIL=<internal-demo-email>" -- node dist/db/seed.js
   ```
 - **PII-Safe Branching:** Create Neon non-production branches with `--schema-only` so production submissions are never cloned into staging or dev.
 - **Upgrading from Legacy `archive/lead-capture-v1`:** Step 2 replaces the legacy initial migration (`0000_mixed_tusk`, 7 tables / 9 PG enums) with `0000_spotty_amphibian` (5 tables / 0 enums). Follow [docs/deploy-runbook.md](docs/deploy-runbook.md) (snapshot + tested restore → maintenance mode → drop legacy v1 objects → deploy → seed → smoke test).

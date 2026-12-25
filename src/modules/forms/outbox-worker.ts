@@ -6,13 +6,82 @@ import {
   submissions,
   testRecipients,
   type DeliveryMode,
+  type OutboxStatus,
 } from '../../db/schema.js';
 import type { AppEnv } from '../../lib/env.js';
 import { renderSubmissionEmail, type ResendClient, type ResendSendResult } from './resend.js';
 
+export const DEFAULT_OUTBOX_BATCH_SIZE = 4;
+export const DEFAULT_OUTBOX_LEASE_MS = 120_000;
+export const DEFAULT_OUTBOX_MAX_ATTEMPTS = 10;
+export const DEFAULT_OUTBOX_BASE_BACKOFF_MS = 30_000;
+export const DEFAULT_OUTBOX_BACKOFF_MULTIPLIER = 3;
+export const DEFAULT_OUTBOX_MAX_BACKOFF_MS = 3_600_000;
+export const DEFAULT_OUTBOX_JITTER_RATIO = 0.15;
+
 const MAX_WAKE_DELAY_MS = 3_600_000;
 const MIN_WAKE_DELAY_MS = 50;
 const MAX_ERROR_LENGTH = 500;
+
+export interface ComputeOutboxRetryBackoffParams {
+  attempts: number;
+  baseBackoffMs?: number;
+  backoffMultiplier?: number;
+  maxBackoffMs?: number;
+  jitterRatio?: number;
+  retryAfterMs?: number;
+  random?: () => number;
+}
+
+/**
+ * Pure exponential-backoff + symmetric-jitter calculator for outbox retries.
+ * Honors explicit provider `Retry-After` values without jittering or undercutting them.
+ */
+export function computeOutboxRetryBackoffMs(params: ComputeOutboxRetryBackoffParams): number {
+  const baseBackoffMs = Math.max(
+    0,
+    Math.trunc(params.baseBackoffMs ?? DEFAULT_OUTBOX_BASE_BACKOFF_MS),
+  );
+  const backoffMultiplier = Math.max(
+    1,
+    params.backoffMultiplier !== undefined && Number.isFinite(params.backoffMultiplier)
+      ? params.backoffMultiplier
+      : DEFAULT_OUTBOX_BACKOFF_MULTIPLIER,
+  );
+  const maxBackoffMs =
+    params.maxBackoffMs !== undefined
+      ? Math.max(0, Math.trunc(params.maxBackoffMs))
+      : Math.max(baseBackoffMs, DEFAULT_OUTBOX_MAX_BACKOFF_MS);
+  const rawJitter =
+    params.jitterRatio !== undefined && Number.isFinite(params.jitterRatio)
+      ? params.jitterRatio
+      : DEFAULT_OUTBOX_JITTER_RATIO;
+  const jitterRatio = Math.min(0.5, Math.max(0, rawJitter));
+  const random = params.random ?? Math.random;
+
+  if (params.retryAfterMs !== undefined && !Number.isNaN(params.retryAfterMs)) {
+    return Math.max(0, Math.min(maxBackoffMs, Math.round(params.retryAfterMs)));
+  }
+
+  if (baseBackoffMs <= 0) {
+    return 0;
+  }
+
+  const attempts = Number.isFinite(params.attempts) ? Math.max(0, params.attempts) : 0;
+  const exponentialMs = Math.min(
+    maxBackoffMs,
+    baseBackoffMs * Math.pow(backoffMultiplier, attempts),
+  );
+
+  if (jitterRatio > 0) {
+    const rawRand = random();
+    const unit = Number.isFinite(rawRand) ? Math.min(1, Math.max(0, rawRand)) : 0.5;
+    const jitterFactor = 1 + (unit * 2 - 1) * jitterRatio;
+    return Math.max(0, Math.min(maxBackoffMs, Math.round(exponentialMs * jitterFactor)));
+  }
+
+  return Math.max(0, Math.min(maxBackoffMs, Math.round(exponentialMs)));
+}
 
 export interface OutboxLogger {
   info(obj: Record<string, unknown>, msg?: string): void;
@@ -46,7 +115,10 @@ export interface CreateOutboxWorkerOptions {
   batchSize?: number;
   leaseMs?: number;
   baseBackoffMs?: number;
+  backoffMultiplier?: number;
   maxBackoffMs?: number;
+  jitterRatio?: number;
+  random?: () => number;
   shutdownDrainTimeoutMs?: number;
   now?: () => Date;
 }
@@ -60,7 +132,12 @@ interface ClaimedOutboxRow {
   recipientEmail: string;
   attempts: number;
   maxAttempts: number;
+  leasedUntilText: string;
+  leasedUntilMs: number;
+  claimedAtMonotonicMs: number;
 }
+
+type OutboxRowOutcome = 'sent' | 'retried' | 'dead_letter' | 'cancelled' | 'lease_lost';
 
 function extractRows(result: unknown): Record<string, unknown>[] {
   if (Array.isArray(result)) {
@@ -81,8 +158,22 @@ function truncateError(message: string): string {
   return `${clean.slice(0, MAX_ERROR_LENGTH - 3)}...`;
 }
 
-function mapClaimedRow(raw: Record<string, unknown>): ClaimedOutboxRow {
+function mapClaimedRow(
+  raw: Record<string, unknown>,
+  claimedAtMonotonicMs: number,
+): ClaimedOutboxRow {
   const deliveryMode = raw.delivery_mode === 'live' ? 'live' : 'demo';
+  const leasedUntilText =
+    typeof raw.leased_until_text === 'string' && raw.leased_until_text.length > 0
+      ? raw.leased_until_text
+      : String(raw.leased_until);
+  const parsedLeasedUntilMs = Number(raw.leased_until_ms);
+  const leasedUntilMs = Number.isFinite(parsedLeasedUntilMs)
+    ? parsedLeasedUntilMs
+    : raw.leased_until instanceof Date
+      ? raw.leased_until.getTime()
+      : Date.parse(leasedUntilText);
+
   return {
     id: String(raw.id),
     siteId: String(raw.site_id),
@@ -94,7 +185,10 @@ function mapClaimedRow(raw: Record<string, unknown>): ClaimedOutboxRow {
         : null,
     recipientEmail: String(raw.recipient_email),
     attempts: Number(raw.attempts ?? 0),
-    maxAttempts: Number(raw.max_attempts ?? 5),
+    maxAttempts: Number(raw.max_attempts ?? DEFAULT_OUTBOX_MAX_ATTEMPTS),
+    leasedUntilText,
+    leasedUntilMs,
+    claimedAtMonotonicMs,
   };
 }
 
@@ -105,10 +199,28 @@ function mapClaimedRow(raw: Record<string, unknown>): ClaimedOutboxRow {
  */
 export function createOutboxWorker(options: CreateOutboxWorkerOptions): OutboxWorker {
   const { db, env, resend, logger } = options;
-  const batchSize = Math.max(1, Math.trunc(options.batchSize ?? 10));
-  const leaseMs = Math.max(1_000, Math.trunc(options.leaseMs ?? 60_000));
-  const baseBackoffMs = Math.max(0, Math.trunc(options.baseBackoffMs ?? 5_000));
-  const maxBackoffMs = Math.max(baseBackoffMs, Math.trunc(options.maxBackoffMs ?? 3_600_000));
+  const batchSize = Math.max(1, Math.trunc(options.batchSize ?? DEFAULT_OUTBOX_BATCH_SIZE));
+  const leaseMs = Math.max(1_000, Math.trunc(options.leaseMs ?? DEFAULT_OUTBOX_LEASE_MS));
+  const baseBackoffMs = Math.max(
+    0,
+    Math.trunc(options.baseBackoffMs ?? DEFAULT_OUTBOX_BASE_BACKOFF_MS),
+  );
+  const backoffMultiplier = Math.max(
+    1,
+    options.backoffMultiplier !== undefined && Number.isFinite(options.backoffMultiplier)
+      ? options.backoffMultiplier
+      : DEFAULT_OUTBOX_BACKOFF_MULTIPLIER,
+  );
+  const maxBackoffMs =
+    options.maxBackoffMs !== undefined
+      ? Math.max(0, Math.trunc(options.maxBackoffMs))
+      : Math.max(baseBackoffMs, DEFAULT_OUTBOX_MAX_BACKOFF_MS);
+  const rawJitterRatio =
+    options.jitterRatio !== undefined && Number.isFinite(options.jitterRatio)
+      ? options.jitterRatio
+      : DEFAULT_OUTBOX_JITTER_RATIO;
+  const jitterRatio = Math.min(0.5, Math.max(0, rawJitterRatio));
+  const random = options.random ?? Math.random;
   const shutdownDrainTimeoutMs = Math.max(0, Math.trunc(options.shutdownDrainTimeoutMs ?? 15_000));
   const hasCustomClock = options.now !== undefined;
   const now = options.now ?? (() => new Date());
@@ -190,8 +302,49 @@ export function createOutboxWorker(options: CreateOutboxWorkerOptions): OutboxWo
     return rows.length;
   }
 
+  function isLeaseExpired(row: ClaimedOutboxRow): boolean {
+    if (hasCustomClock) {
+      return now().getTime() >= row.leasedUntilMs;
+    }
+    return performance.now() - row.claimedAtMonotonicMs >= leaseMs;
+  }
+
+  function fencedLeaseCondition(row: ClaimedOutboxRow) {
+    return and(
+      eq(notificationOutbox.id, row.id),
+      eq(notificationOutbox.status, 'processing'),
+      sql`${notificationOutbox.leasedUntil} = CAST(${row.leasedUntilText} AS timestamptz)`,
+    );
+  }
+
+  function logLeaseExpired(row: ClaimedOutboxRow): void {
+    logger.warn(
+      {
+        outboxId: row.id,
+        siteId: row.siteId,
+        submissionId: row.submissionId,
+        deliveryMode: row.deliveryMode,
+      },
+      'Skipping outbox delivery because worker lease expired',
+    );
+  }
+
+  function logLeaseLost(row: ClaimedOutboxRow, attemptedStatus: OutboxStatus): void {
+    logger.warn(
+      {
+        outboxId: row.id,
+        siteId: row.siteId,
+        submissionId: row.submissionId,
+        deliveryMode: row.deliveryMode,
+        attemptedStatus,
+      },
+      'Lost outbox lease before recording delivery outcome',
+    );
+  }
+
   async function claimPendingBatch(): Promise<ClaimedOutboxRow[]> {
     const nowExpr = sqlNow();
+    const claimedAtMonotonicMs = performance.now();
     const result = await db.execute(sql`
       WITH next_rows AS (
         SELECT id
@@ -209,28 +362,52 @@ export function createOutboxWorker(options: CreateOutboxWorkerOptions): OutboxWo
         updated_at = ${nowExpr}
       FROM next_rows
       WHERE o.id = next_rows.id
-      RETURNING o.*
+      RETURNING
+        o.*,
+        o.leased_until::text AS leased_until_text,
+        (EXTRACT(EPOCH FROM o.leased_until) * 1000) AS leased_until_ms
     `);
 
-    return extractRows(result).map(mapClaimedRow);
+    return extractRows(result).map((raw) => mapClaimedRow(raw, claimedAtMonotonicMs));
   }
 
-  async function releaseUnstartedRows(ids: string[]): Promise<void> {
-    if (ids.length === 0) return;
+  async function releaseUnstartedRows(rows: ClaimedOutboxRow[]): Promise<void> {
+    if (rows.length === 0) return;
     const nowExpr = sqlNow();
-    await db
-      .update(notificationOutbox)
-      .set({
-        status: 'pending',
-        leasedUntil: null,
-        updatedAt: nowExpr,
-      })
-      .where(and(inArray(notificationOutbox.id, ids), eq(notificationOutbox.status, 'processing')));
+    const idsByLease = new Map<string, string[]>();
+    for (const row of rows) {
+      const bucket = idsByLease.get(row.leasedUntilText);
+      if (bucket) {
+        bucket.push(row.id);
+      } else {
+        idsByLease.set(row.leasedUntilText, [row.id]);
+      }
+    }
+
+    for (const [leasedUntilText, ids] of idsByLease) {
+      await db
+        .update(notificationOutbox)
+        .set({
+          status: 'pending',
+          leasedUntil: null,
+          updatedAt: nowExpr,
+        })
+        .where(
+          and(
+            inArray(notificationOutbox.id, ids),
+            eq(notificationOutbox.status, 'processing'),
+            sql`${notificationOutbox.leasedUntil} = CAST(${leasedUntilText} AS timestamptz)`,
+          ),
+        );
+    }
   }
 
-  async function cancelClaimedRow(row: ClaimedOutboxRow, reason: string): Promise<void> {
+  async function cancelClaimedRow(
+    row: ClaimedOutboxRow,
+    reason: string,
+  ): Promise<'cancelled' | 'lease_lost'> {
     const nowExpr = sqlNow();
-    await db
+    const updated = await db
       .update(notificationOutbox)
       .set({
         status: 'cancelled',
@@ -238,7 +415,13 @@ export function createOutboxWorker(options: CreateOutboxWorkerOptions): OutboxWo
         lastError: truncateError(reason),
         updatedAt: nowExpr,
       })
-      .where(and(eq(notificationOutbox.id, row.id), eq(notificationOutbox.status, 'processing')));
+      .where(fencedLeaseCondition(row))
+      .returning({ id: notificationOutbox.id });
+
+    if (updated.length === 0) {
+      logLeaseLost(row, 'cancelled');
+      return 'lease_lost';
+    }
 
     logger.info(
       {
@@ -250,36 +433,41 @@ export function createOutboxWorker(options: CreateOutboxWorkerOptions): OutboxWo
       },
       'Cancelled outbox notification on pre-send re-check',
     );
+    return 'cancelled';
   }
 
-  async function processClaimedRow(
-    row: ClaimedOutboxRow,
-  ): Promise<'sent' | 'retried' | 'dead_letter' | 'cancelled'> {
+  async function processClaimedRow(row: ClaimedOutboxRow): Promise<OutboxRowOutcome> {
+    if (isLeaseExpired(row)) {
+      logLeaseExpired(row);
+      return 'lease_lost';
+    }
+
     const [site] = await db.select().from(sites).where(eq(sites.id, row.siteId)).limit(1);
 
     if (!site) {
-      await cancelClaimedRow(row, 'Site no longer exists.');
-      return 'cancelled';
+      return await cancelClaimedRow(row, 'Site no longer exists.');
     }
 
     if (site.mode === 'disabled') {
-      await cancelClaimedRow(row, 'Site is disabled.');
-      return 'cancelled';
+      return await cancelClaimedRow(row, 'Site is disabled.');
     }
 
     if (row.deliveryMode === 'live') {
       if (!env.allowLiveDelivery) {
-        await cancelClaimedRow(row, 'Live email delivery is disabled in this environment.');
-        return 'cancelled';
+        return await cancelClaimedRow(row, 'Live email delivery is disabled in this environment.');
       }
       if (site.mode !== 'live') {
-        await cancelClaimedRow(row, 'Site is no longer in live mode.');
-        return 'cancelled';
+        return await cancelClaimedRow(row, 'Site is no longer in live mode.');
+      }
+      if (!site.notificationEmail || site.notificationEmail !== row.recipientEmail) {
+        return await cancelClaimedRow(
+          row,
+          'Site notification email no longer matches outbox recipient.',
+        );
       }
     } else {
       if (!row.testRecipientId) {
-        await cancelClaimedRow(row, 'Demo outbox row is missing test recipient.');
-        return 'cancelled';
+        return await cancelClaimedRow(row, 'Demo outbox row is missing test recipient.');
       }
 
       const [recipient] = await db
@@ -289,23 +477,19 @@ export function createOutboxWorker(options: CreateOutboxWorkerOptions): OutboxWo
         .limit(1);
 
       if (!recipient) {
-        await cancelClaimedRow(row, 'Demo test recipient no longer exists.');
-        return 'cancelled';
+        return await cancelClaimedRow(row, 'Demo test recipient no longer exists.');
       }
 
       if (recipient.siteId !== row.siteId || recipient.email !== row.recipientEmail) {
-        await cancelClaimedRow(row, 'Demo test recipient does not match outbox target.');
-        return 'cancelled';
+        return await cancelClaimedRow(row, 'Demo test recipient does not match outbox target.');
       }
 
       if (recipient.revokedAt !== null) {
-        await cancelClaimedRow(row, 'Demo test recipient was revoked.');
-        return 'cancelled';
+        return await cancelClaimedRow(row, 'Demo test recipient was revoked.');
       }
 
       if (recipient.expiresAt !== null && recipient.expiresAt.getTime() <= now().getTime()) {
-        await cancelClaimedRow(row, 'Demo test recipient has expired.');
-        return 'cancelled';
+        return await cancelClaimedRow(row, 'Demo test recipient has expired.');
       }
     }
 
@@ -316,8 +500,7 @@ export function createOutboxWorker(options: CreateOutboxWorkerOptions): OutboxWo
       .limit(1);
 
     if (!submission) {
-      await cancelClaimedRow(row, 'Submission record no longer exists.');
-      return 'cancelled';
+      return await cancelClaimedRow(row, 'Submission record no longer exists.');
     }
 
     const rendered = renderSubmissionEmail({
@@ -337,6 +520,11 @@ export function createOutboxWorker(options: CreateOutboxWorkerOptions): OutboxWo
       payload: submission.payload,
       submittedAt: submission.createdAt,
     });
+
+    if (isLeaseExpired(row)) {
+      logLeaseExpired(row);
+      return 'lease_lost';
+    }
 
     let sendResult: ResendSendResult;
     try {
@@ -361,7 +549,7 @@ export function createOutboxWorker(options: CreateOutboxWorkerOptions): OutboxWo
     const nextAttempts = Math.min(row.attempts + 1, row.maxAttempts);
 
     if (sendResult.ok) {
-      await db
+      const updated = await db
         .update(notificationOutbox)
         .set({
           status: 'sent',
@@ -372,7 +560,13 @@ export function createOutboxWorker(options: CreateOutboxWorkerOptions): OutboxWo
           lastError: null,
           updatedAt: nowExpr,
         })
-        .where(and(eq(notificationOutbox.id, row.id), eq(notificationOutbox.status, 'processing')));
+        .where(fencedLeaseCondition(row))
+        .returning({ id: notificationOutbox.id });
+
+      if (updated.length === 0) {
+        logLeaseLost(row, 'sent');
+        return 'lease_lost';
+      }
 
       logger.info(
         {
@@ -389,13 +583,17 @@ export function createOutboxWorker(options: CreateOutboxWorkerOptions): OutboxWo
     }
 
     if (sendResult.retryable && row.attempts + 1 < row.maxAttempts) {
-      const rawBackoffMs =
-        sendResult.retryAfterMs !== undefined
-          ? sendResult.retryAfterMs
-          : baseBackoffMs * Math.pow(2, row.attempts);
-      const backoffMs = Math.max(0, Math.min(maxBackoffMs, Math.round(rawBackoffMs)));
+      const backoffMs = computeOutboxRetryBackoffMs({
+        attempts: row.attempts,
+        baseBackoffMs,
+        backoffMultiplier,
+        maxBackoffMs,
+        jitterRatio,
+        retryAfterMs: sendResult.retryAfterMs,
+        random,
+      });
 
-      await db
+      const updated = await db
         .update(notificationOutbox)
         .set({
           status: 'pending',
@@ -405,7 +603,13 @@ export function createOutboxWorker(options: CreateOutboxWorkerOptions): OutboxWo
           lastError: truncateError(sendResult.error),
           updatedAt: nowExpr,
         })
-        .where(and(eq(notificationOutbox.id, row.id), eq(notificationOutbox.status, 'processing')));
+        .where(fencedLeaseCondition(row))
+        .returning({ id: notificationOutbox.id });
+
+      if (updated.length === 0) {
+        logLeaseLost(row, 'pending');
+        return 'lease_lost';
+      }
 
       logger.warn(
         {
@@ -424,7 +628,7 @@ export function createOutboxWorker(options: CreateOutboxWorkerOptions): OutboxWo
     }
 
     const finalAttempts = sendResult.retryable ? row.maxAttempts : nextAttempts;
-    await db
+    const updated = await db
       .update(notificationOutbox)
       .set({
         status: 'dead_letter',
@@ -433,7 +637,13 @@ export function createOutboxWorker(options: CreateOutboxWorkerOptions): OutboxWo
         lastError: truncateError(sendResult.error),
         updatedAt: nowExpr,
       })
-      .where(and(eq(notificationOutbox.id, row.id), eq(notificationOutbox.status, 'processing')));
+      .where(fencedLeaseCondition(row))
+      .returning({ id: notificationOutbox.id });
+
+    if (updated.length === 0) {
+      logLeaseLost(row, 'dead_letter');
+      return 'lease_lost';
+    }
 
     logger.error(
       {
@@ -505,8 +715,7 @@ export function createOutboxWorker(options: CreateOutboxWorkerOptions): OutboxWo
 
         for (let i = 0; i < batch.length; i += 1) {
           if (stopped) {
-            const remainingIds = batch.slice(i).map((item) => item.id);
-            await releaseUnstartedRows(remainingIds);
+            await releaseUnstartedRows(batch.slice(i));
             break;
           }
 
@@ -515,7 +724,7 @@ export function createOutboxWorker(options: CreateOutboxWorkerOptions): OutboxWo
           if (outcome === 'sent') summary.sent += 1;
           else if (outcome === 'retried') summary.retried += 1;
           else if (outcome === 'dead_letter') summary.deadLettered += 1;
-          else summary.cancelled += 1;
+          else if (outcome === 'cancelled') summary.cancelled += 1;
         }
 
         if (stopped) break;

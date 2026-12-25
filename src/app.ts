@@ -218,6 +218,7 @@ export async function buildApp(options: BuildAppOptions): Promise<AppContext> {
     db,
     env,
     originRegistry,
+    now: options.now,
     onOutboxRetry: () => {
       outboxWorker.nudge();
     },

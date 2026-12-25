@@ -5,6 +5,7 @@ import {
   notificationOutbox,
   siteOrigins,
   sites,
+  submissions,
   testRecipients,
   type NotificationOutboxRow,
   type SiteOriginRow,
@@ -30,8 +31,12 @@ import {
 
 export interface AdminRoutesDeps {
   db: AppDatabase;
-  env: Pick<AppEnv, 'adminApiKey' | 'rateLimitAdminMax' | 'rateLimitWindowMs'>;
+  env: Pick<
+    AppEnv,
+    'adminApiKey' | 'allowLiveDelivery' | 'rateLimitAdminMax' | 'rateLimitWindowMs'
+  >;
   originRegistry: OriginRegistry;
+  now?: () => Date;
   onOutboxRetry?: () => void;
 }
 
@@ -692,6 +697,8 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRoutesDeps)
     }
 
     const txResult = await db.transaction(async (tx) => {
+      const nowExpr = deps.now ? sql`CAST(${deps.now().toISOString()} AS timestamptz)` : sql`now()`;
+
       const [existing] = await tx
         .select()
         .from(notificationOutbox)
@@ -703,9 +710,15 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRoutesDeps)
       }
 
       const [siteRow] = await tx
-        .select({ id: sites.id, slug: sites.slug, mode: sites.mode })
+        .select({
+          id: sites.id,
+          slug: sites.slug,
+          mode: sites.mode,
+          notificationEmail: sites.notificationEmail,
+        })
         .from(sites)
-        .where(eq(sites.id, existing.siteId));
+        .where(eq(sites.id, existing.siteId))
+        .limit(1);
 
       if (!siteRow) {
         return { kind: 'not_found' as const };
@@ -725,15 +738,95 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRoutesDeps)
         };
       }
 
+      if (existing.deliveryMode === 'live') {
+        if (!env.allowLiveDelivery) {
+          return {
+            kind: 'conflict' as const,
+            message: 'Cannot retry live outbox item while ALLOW_LIVE_DELIVERY is false.',
+          };
+        }
+        if (siteRow.mode !== 'live') {
+          return {
+            kind: 'conflict' as const,
+            message: 'Cannot retry live outbox item while site is not in live mode.',
+          };
+        }
+        if (!siteRow.notificationEmail || siteRow.notificationEmail !== existing.recipientEmail) {
+          return {
+            kind: 'conflict' as const,
+            message:
+              'Cannot retry live outbox item because site notificationEmail no longer matches the outbox recipient.',
+          };
+        }
+      } else {
+        if (!existing.testRecipientId) {
+          return {
+            kind: 'conflict' as const,
+            message: 'Cannot retry demo outbox item without a linked test recipient.',
+          };
+        }
+
+        const [recipient] = await tx
+          .select({
+            id: testRecipients.id,
+            siteId: testRecipients.siteId,
+            email: testRecipients.email,
+            revokedAt: testRecipients.revokedAt,
+            isExpired: sql<boolean>`${testRecipients.expiresAt} IS NOT NULL AND ${testRecipients.expiresAt} <= ${nowExpr}`,
+          })
+          .from(testRecipients)
+          .where(eq(testRecipients.id, existing.testRecipientId))
+          .limit(1);
+
+        if (
+          !recipient ||
+          recipient.siteId !== existing.siteId ||
+          recipient.email !== existing.recipientEmail
+        ) {
+          return {
+            kind: 'conflict' as const,
+            message:
+              'Cannot retry demo outbox item because the linked test recipient no longer matches.',
+          };
+        }
+
+        if (recipient.revokedAt !== null) {
+          return {
+            kind: 'conflict' as const,
+            message: 'Cannot retry demo outbox item because the test recipient has been revoked.',
+          };
+        }
+
+        if (recipient.isExpired) {
+          return {
+            kind: 'conflict' as const,
+            message: 'Cannot retry demo outbox item because the test recipient has expired.',
+          };
+        }
+      }
+
+      const [submissionRow] = await tx
+        .select({ id: submissions.id })
+        .from(submissions)
+        .where(eq(submissions.id, existing.submissionId))
+        .limit(1);
+
+      if (!submissionRow) {
+        return {
+          kind: 'conflict' as const,
+          message: 'Cannot retry outbox item because the referenced submission no longer exists.',
+        };
+      }
+
       const [updated] = await tx
         .update(notificationOutbox)
         .set({
           status: 'pending',
           attempts: 0,
-          nextAttemptAt: sql`now()`,
+          nextAttemptAt: nowExpr,
           leasedUntil: null,
           lastError: null,
-          updatedAt: sql`now()`,
+          updatedAt: nowExpr,
         })
         .where(eq(notificationOutbox.id, existing.id))
         .returning();

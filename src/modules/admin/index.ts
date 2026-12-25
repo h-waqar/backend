@@ -12,11 +12,13 @@ export interface AdminPluginDeps {
     AppEnv,
     | 'adminApiKey'
     | 'adminAllowedOrigins'
+    | 'allowLiveDelivery'
     | 'isLocalDevOrTest'
     | 'rateLimitAdminMax'
     | 'rateLimitWindowMs'
   >;
   originRegistry: OriginRegistry;
+  now?: () => Date;
   onOutboxRetry?: () => void;
 }
 
@@ -24,7 +26,7 @@ export async function registerAdminPlugin(
   app: FastifyInstance,
   deps: AdminPluginDeps,
 ): Promise<void> {
-  const { db, env, originRegistry, onOutboxRetry } = deps;
+  const { db, env, originRegistry, now, onOutboxRetry } = deps;
 
   await app.register(
     async (adminApp) => {
@@ -117,7 +119,7 @@ export async function registerAdminPlugin(
         });
       });
 
-      registerAdminRoutes(adminApp, { db, env, originRegistry, onOutboxRetry });
+      registerAdminRoutes(adminApp, { db, env, originRegistry, now, onOutboxRetry });
     },
     { prefix: '/v1/admin' },
   );

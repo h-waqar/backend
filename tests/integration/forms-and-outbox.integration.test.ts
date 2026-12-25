@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { eq, inArray, sql } from 'drizzle-orm';
+import Fastify, { type FastifyError } from 'fastify';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildApp, type AppContext } from '../../src/app.js';
 import {
@@ -17,10 +18,16 @@ import {
   type SiteMode,
   type SiteRow,
 } from '../../src/db/schema.js';
+import { createOriginRegistry } from '../../src/lib/cors.js';
 import { parseEnv, type AppEnv } from '../../src/lib/env.js';
+import { buildLoggerOptions } from '../../src/lib/logger.js';
 import { generateReferenceId } from '../../src/lib/reference-id.js';
 import {
+  DEFAULT_OUTBOX_MAX_ATTEMPTS,
+  createFormSubmissionHandler,
   createOutboxWorker,
+  createTurnstileVerifier,
+  registerFormsRoutes,
   type OutboxLogger,
   type OutboxWorker,
   type ResendClient,
@@ -1042,6 +1049,130 @@ describe.skipIf(!TEST_DATABASE_URL)(
         expect(subRows).toHaveLength(1);
       });
 
+      it('maps Cloudflare Turnstile server/config error codes to HTTP 503 and logs structured warning without token or secret', async () => {
+        const suffix = uniqueSuffix();
+        const origin = `https://turnstile-srv-${suffix}.example.test`;
+        const { site } = await createSiteFixture({
+          slug: `turn-srv-${suffix}`,
+          name: 'Turnstile Server Error Site',
+          referencePrefix: makePrefix('S', suffix),
+          origin,
+          recipients: [{ email: `qa-turn-srv-${suffix}@example.test` }],
+        });
+
+        const fetchImpl = vi
+          .fn<typeof fetch>()
+          .mockResolvedValueOnce(
+            new Response(
+              JSON.stringify({
+                success: false,
+                'error-codes': ['internal-error'],
+              }),
+              { status: 200 },
+            ),
+          )
+          .mockResolvedValueOnce(
+            new Response(
+              JSON.stringify({
+                success: false,
+                'error-codes': ['invalid-input-secret'],
+              }),
+              { status: 200 },
+            ),
+          );
+
+        const verifier = createTurnstileVerifier({
+          secretKey: STRONG_SECRETS.TURNSTILE_SECRET_KEY,
+          fetchImpl,
+        });
+
+        const handleSubmission = createFormSubmissionHandler({
+          db: handle.db,
+          env: makeTestEnv(),
+          turnstile: verifier,
+          outboxWorker: makeNoopWorker(),
+        });
+
+        const warnSpy = vi.fn();
+        const logger: OutboxLogger = {
+          ...makeSilentLogger(),
+          warn: warnSpy,
+        };
+        const sentinelToken = `cf-turnstile-secret-sentinel-${suffix}`;
+
+        const res1 = await handleSubmission({
+          siteSlug: site.slug,
+          originHeader: origin,
+          idempotencyKeyHeader: `idem-tsrv-1-${suffix}`,
+          rawBody: validSubmissionBody({ turnstileToken: sentinelToken }),
+          clientIp: '203.0.113.10',
+          userAgentHeader: 'VitestTurnstileAgent/1.0',
+          logger,
+        });
+        expect(res1).toEqual({
+          statusCode: 503,
+          body: {
+            ok: false,
+            message: 'Verification service temporarily unavailable. Please try again.',
+          },
+        });
+
+        const res2 = await handleSubmission({
+          siteSlug: site.slug,
+          originHeader: origin,
+          idempotencyKeyHeader: `idem-tsrv-2-${suffix}`,
+          rawBody: validSubmissionBody({ turnstileToken: sentinelToken }),
+          clientIp: '203.0.113.10',
+          userAgentHeader: 'VitestTurnstileAgent/1.0',
+          logger,
+        });
+        expect(res2).toEqual({
+          statusCode: 503,
+          body: {
+            ok: false,
+            message: 'Verification service temporarily unavailable. Please try again.',
+          },
+        });
+
+        expect(fetchImpl).toHaveBeenCalledTimes(2);
+        expect(warnSpy).toHaveBeenCalledTimes(2);
+        expect(warnSpy).toHaveBeenNthCalledWith(
+          1,
+          {
+            siteId: site.id,
+            siteSlug: site.slug,
+            reason: 'unavailable',
+            turnstileErrorCodes: ['internal-error'],
+          },
+          'Turnstile verification unavailable',
+        );
+        expect(warnSpy).toHaveBeenNthCalledWith(
+          2,
+          {
+            siteId: site.id,
+            siteSlug: site.slug,
+            reason: 'unavailable',
+            turnstileErrorCodes: ['invalid-input-secret'],
+          },
+          'Turnstile verification unavailable',
+        );
+
+        const serializedWarnArgs = JSON.stringify(warnSpy.mock.calls);
+        expect(serializedWarnArgs).not.toContain(sentinelToken);
+        expect(serializedWarnArgs).not.toContain(STRONG_SECRETS.TURNSTILE_SECRET_KEY);
+
+        const subRows = await handle.db
+          .select()
+          .from(submissions)
+          .where(eq(submissions.siteId, site.id));
+        const outboxRows = await handle.db
+          .select()
+          .from(notificationOutbox)
+          .where(eq(notificationOutbox.siteId, site.id));
+        expect(subRows).toHaveLength(0);
+        expect(outboxRows).toHaveLength(0);
+      });
+
       it('enforces per-IP rate limiting (429) respecting TRUST_PROXY_HOPS and X-Forwarded-For', async () => {
         const suffix = uniqueSuffix();
         const origin = `https://ratelimit-${suffix}.example.test`;
@@ -1689,6 +1820,76 @@ describe.skipIf(!TEST_DATABASE_URL)(
           .where(eq(notificationOutbox.siteId, site.id));
         expect(subRows).toHaveLength(6);
         expect(outboxRows).toHaveLength(6);
+      });
+
+      it('serializes concurrent sliding-window dedup checks across distinct Idempotency-Keys to create exactly 1 submission and 1 outbox row', async () => {
+        const suffix = uniqueSuffix();
+        const origin = `https://dedup-lock-${suffix}.example.test`;
+        const { site } = await createSiteFixture({
+          slug: `dedup-lock-${suffix}`,
+          name: 'Serialized Dedup Lock Site',
+          referencePrefix: makePrefix('D', suffix),
+          origin,
+          recipients: [{ email: `qa-dedup-lock-${suffix}@example.test` }],
+        });
+
+        const { verifier } = makeTurnstileMock();
+        const { client: resend } = makeResendMock();
+        const { app } = await mountApp({
+          env: makeTestEnv({
+            SUBMISSION_DEDUP_WINDOW_MS: '300000',
+            RATE_LIMIT_PUBLIC_MAX: '50',
+          }),
+          turnstile: verifier,
+          resend,
+          outboxWorker: makeNoopWorker(),
+        });
+
+        const identicalBody = validSubmissionBody({
+          customerName: 'Concurrent Dedup Lead',
+          customerContact: '+1-555-0177',
+          customerEmail: 'dedup-race@example.test',
+          notes: 'Simultaneous submit with distinct keys',
+        });
+
+        const responses = await Promise.all(
+          Array.from({ length: 6 }, (_, idx) =>
+            app.inject({
+              method: 'POST',
+              url: `/v1/forms/${site.slug}/submissions`,
+              headers: {
+                origin,
+                'content-type': 'application/json',
+                'idempotency-key': `idem-dedup-conc-${idx}-${suffix}`,
+              },
+              payload: identicalBody,
+            }),
+          ),
+        );
+
+        const refIds: string[] = [];
+        for (const res of responses) {
+          expect(res.statusCode).toBe(200);
+          const body = res.json<{ ok: boolean; referenceId: string }>();
+          expect(body.ok).toBe(true);
+          expect(typeof body.referenceId).toBe('string');
+          refIds.push(body.referenceId);
+        }
+
+        expect(refIds).toHaveLength(6);
+        expect(new Set(refIds).size).toBe(1);
+
+        const subRows = await handle.db
+          .select()
+          .from(submissions)
+          .where(eq(submissions.siteId, site.id));
+        const outboxRows = await handle.db
+          .select()
+          .from(notificationOutbox)
+          .where(eq(notificationOutbox.siteId, site.id));
+        expect(subRows).toHaveLength(1);
+        expect(outboxRows).toHaveLength(1);
+        expect(subRows[0]?.referenceId).toBe(refIds[0]);
       });
     });
 
@@ -2846,6 +3047,800 @@ describe.skipIf(!TEST_DATABASE_URL)(
           await handle.pool.query(
             `DROP TRIGGER IF EXISTS ${triggerName} ON public.notification_outbox;`,
           );
+          await handle.pool.query(`DROP FUNCTION IF EXISTS public.${triggerFnName}();`);
+        }
+      });
+
+      it('prevents stale workers from clobbering reclaimed outbox rows via leased_until fencing across sent, retryable, and dead_letter outcomes', async () => {
+        const suffix = uniqueSuffix();
+        const qaEmail = `qa-fence-${suffix}@example.test`;
+        const { site, recipientIds } = await createSiteFixture({
+          slug: `fence-${suffix}`,
+          name: 'Lease Fencing Site',
+          referencePrefix: makePrefix('F', suffix),
+          recipients: [{ email: qaEmail }],
+        });
+
+        let currentTime = new Date('2026-06-15T12:00:00.000Z');
+        const now = () => currentTime;
+
+        async function insertPendingRow(tag: string) {
+          const refId = generateReferenceId(site.referencePrefix, currentTime);
+          const [sub] = await handle.db
+            .insert(submissions)
+            .values({
+              siteId: site.id,
+              formType: 'contact',
+              referenceId: refId,
+              modeAtCapture: 'demo',
+              customerName: `Fence Customer ${tag}`,
+              customerContact: '+1-555-0144',
+              idempotencyKey: `idem-fence-${tag}-${suffix}`,
+              requestHash: crypto.createHash('sha256').update(`${tag}-${suffix}`).digest('hex'),
+              createdAt: currentTime,
+            })
+            .returning();
+
+          const [outboxRow] = await handle.db
+            .insert(notificationOutbox)
+            .values({
+              siteId: site.id,
+              submissionId: sub!.id,
+              deliveryMode: 'demo',
+              testRecipientId: recipientIds[0]!,
+              recipientEmail: qaEmail,
+              status: 'pending',
+              attempts: 0,
+              maxAttempts: 5,
+              nextAttemptAt: currentTime,
+              createdAt: currentTime,
+              updatedAt: currentTime,
+              payload: { referenceId: refId },
+            })
+            .returning();
+
+          return outboxRow!;
+        }
+
+        // Case 1: Stale Worker A returns { ok: true } after Worker B already reclaimed and delivered
+        {
+          const row = await insertPendingRow('sent');
+
+          let markAStarted!: () => void;
+          const workerAStarted = new Promise<void>((resolve) => {
+            markAStarted = resolve;
+          });
+          let releaseWorkerA!: (result: ResendSendResult) => void;
+          const workerAGate = new Promise<ResendSendResult>((resolve) => {
+            releaseWorkerA = resolve;
+          });
+
+          const warnSpyA = vi.fn();
+          const loggerA: OutboxLogger = { ...makeSilentLogger(), warn: warnSpyA };
+          const { client: resendA } = makeResendMock(async () => {
+            markAStarted();
+            return workerAGate;
+          });
+          const { client: resendB } = makeResendMock(async () => ({
+            ok: true,
+            messageId: 're_worker_b',
+          }));
+
+          const workerA = trackWorker(
+            createOutboxWorker({
+              db: handle.db,
+              env: makeTestEnv(),
+              resend: resendA,
+              logger: loggerA,
+              leaseMs: 5_000,
+              now,
+            }),
+          );
+          const workerB = trackWorker(
+            createOutboxWorker({
+              db: handle.db,
+              env: makeTestEnv(),
+              resend: resendB,
+              logger: makeSilentLogger(),
+              leaseMs: 60_000,
+              now,
+            }),
+          );
+
+          const drainA = workerA.drainOnce();
+          await workerAStarted;
+
+          // Advance past Worker A's 5s lease so Worker B reclaims and completes delivery
+          currentTime = new Date(currentTime.getTime() + 10_000);
+          const summaryB = await workerB.drainOnce();
+          expect(summaryB.reclaimed).toBe(1);
+          expect(summaryB.sent).toBe(1);
+
+          // Unblock stale Worker A with a stale success result
+          releaseWorkerA({ ok: true, messageId: 're_worker_a_stale' });
+          const summaryA = await drainA;
+          expect(summaryA.sent).toBe(0);
+          expect(summaryA.retried).toBe(0);
+          expect(summaryA.deadLettered).toBe(0);
+          expect(warnSpyA).toHaveBeenCalledWith(
+            expect.objectContaining({
+              outboxId: row.id,
+              attemptedStatus: 'sent',
+            }),
+            'Lost outbox lease before recording delivery outcome',
+          );
+
+          const [persisted] = await handle.db
+            .select()
+            .from(notificationOutbox)
+            .where(eq(notificationOutbox.id, row.id));
+          expect(persisted?.status).toBe('sent');
+          expect(persisted?.providerMessageId).toBe('re_worker_b');
+          expect(persisted?.attempts).toBe(2);
+          expect(persisted?.leasedUntil).toBeNull();
+          expect(persisted?.lastError).toBeNull();
+        }
+
+        // Case 2 & Case 3: While Worker B holds the reclaimed 'processing' lease in-flight,
+        // stale Worker A returning retryable 503 or non-retryable 422 dead_letter MUST NOT clobber Worker B.
+        const staleFailureCases: Array<{
+          tag: string;
+          staleResult: ResendSendResult;
+          expectedAttemptedStatus: 'pending' | 'dead_letter';
+          winnerMessageId: string;
+        }> = [
+          {
+            tag: 'retryable',
+            staleResult: {
+              ok: false,
+              retryable: true,
+              statusCode: 503,
+              error: 'Resend API temporary failure (HTTP 503).',
+            },
+            expectedAttemptedStatus: 'pending',
+            winnerMessageId: 're_worker_b_after_retryable',
+          },
+          {
+            tag: 'deadletter',
+            staleResult: {
+              ok: false,
+              retryable: false,
+              statusCode: 422,
+              error: 'Resend API rejected request (HTTP 422: validation_error).',
+            },
+            expectedAttemptedStatus: 'dead_letter',
+            winnerMessageId: 're_worker_b_after_deadletter',
+          },
+        ];
+
+        for (const testCase of staleFailureCases) {
+          currentTime = new Date(currentTime.getTime() + 10_000);
+          const row = await insertPendingRow(testCase.tag);
+
+          let markAStarted!: () => void;
+          const workerAStarted = new Promise<void>((resolve) => {
+            markAStarted = resolve;
+          });
+          let releaseWorkerA!: (result: ResendSendResult) => void;
+          const workerAGate = new Promise<ResendSendResult>((resolve) => {
+            releaseWorkerA = resolve;
+          });
+
+          let markBStarted!: () => void;
+          const workerBStarted = new Promise<void>((resolve) => {
+            markBStarted = resolve;
+          });
+          let releaseWorkerB!: (result: ResendSendResult) => void;
+          const workerBGate = new Promise<ResendSendResult>((resolve) => {
+            releaseWorkerB = resolve;
+          });
+
+          const warnSpyA = vi.fn();
+          const loggerA: OutboxLogger = { ...makeSilentLogger(), warn: warnSpyA };
+
+          const workerA = trackWorker(
+            createOutboxWorker({
+              db: handle.db,
+              env: makeTestEnv(),
+              resend: makeResendMock(async () => {
+                markAStarted();
+                return workerAGate;
+              }).client,
+              logger: loggerA,
+              leaseMs: 5_000,
+              now,
+            }),
+          );
+          const workerB = trackWorker(
+            createOutboxWorker({
+              db: handle.db,
+              env: makeTestEnv(),
+              resend: makeResendMock(async () => {
+                markBStarted();
+                return workerBGate;
+              }).client,
+              logger: makeSilentLogger(),
+              leaseMs: 60_000,
+              now,
+            }),
+          );
+
+          const drainA = workerA.drainOnce();
+          await workerAStarted;
+
+          // Advance past Worker A's lease and let Worker B reclaim & pause in-flight
+          currentTime = new Date(currentTime.getTime() + 10_000);
+          const drainB = workerB.drainOnce();
+          await workerBStarted;
+
+          // Stale Worker A finishes with an error while Worker B holds the active 'processing' lease
+          releaseWorkerA(testCase.staleResult);
+          const summaryA = await drainA;
+          await workerA.stop(5_000);
+
+          expect(summaryA.sent).toBe(0);
+          expect(summaryA.retried).toBe(0);
+          expect(summaryA.deadLettered).toBe(0);
+          expect(warnSpyA).toHaveBeenCalledWith(
+            expect.objectContaining({
+              outboxId: row.id,
+              attemptedStatus: testCase.expectedAttemptedStatus,
+            }),
+            'Lost outbox lease before recording delivery outcome',
+          );
+
+          // Row must still belong to Worker B in 'processing' state
+          const [midFlight] = await handle.db
+            .select()
+            .from(notificationOutbox)
+            .where(eq(notificationOutbox.id, row.id));
+          expect(midFlight?.status).toBe('processing');
+          expect(midFlight?.attempts).toBe(1);
+          expect(midFlight?.leasedUntil).toBeInstanceOf(Date);
+
+          // Now Worker B finishes successfully and records the final state
+          releaseWorkerB({ ok: true, messageId: testCase.winnerMessageId });
+          const summaryB = await drainB;
+          expect(summaryB.reclaimed).toBe(1);
+          expect(summaryB.sent).toBe(1);
+
+          const [afterB] = await handle.db
+            .select()
+            .from(notificationOutbox)
+            .where(eq(notificationOutbox.id, row.id));
+          expect(afterB?.status).toBe('sent');
+          expect(afterB?.providerMessageId).toBe(testCase.winnerMessageId);
+          expect(afterB?.attempts).toBe(2);
+          expect(afterB?.leasedUntil).toBeNull();
+          expect(afterB?.lastError).toBeNull();
+          expect(workerB.hasPendingTimer()).toBe(false);
+        }
+      });
+
+      it('skips resend.sendEmail for remaining rows in a batch once the worker lease expires', async () => {
+        const suffix = uniqueSuffix();
+        const qaEmail = `qa-skip-${suffix}@example.test`;
+        const { site, recipientIds } = await createSiteFixture({
+          slug: `skip-${suffix}`,
+          name: 'Expired Lease Skip Site',
+          referencePrefix: makePrefix('K', suffix),
+          recipients: [{ email: qaEmail }],
+        });
+
+        let currentTime = new Date('2026-06-15T12:00:00.000Z');
+        const now = () => currentTime;
+
+        const insertedRows = [];
+        for (let idx = 0; idx < 2; idx += 1) {
+          const refId = generateReferenceId(site.referencePrefix, currentTime);
+          const createdAt = new Date(currentTime.getTime() + idx);
+          const [sub] = await handle.db
+            .insert(submissions)
+            .values({
+              siteId: site.id,
+              formType: 'contact',
+              referenceId: refId,
+              modeAtCapture: 'demo',
+              customerName: `Batch Customer ${idx + 1}`,
+              customerContact: `+1-555-015${idx}`,
+              idempotencyKey: `idem-skip-${idx}-${suffix}`,
+              requestHash: crypto
+                .createHash('sha256')
+                .update(`skip-${idx}-${suffix}`)
+                .digest('hex'),
+              createdAt,
+            })
+            .returning();
+
+          const [outboxRow] = await handle.db
+            .insert(notificationOutbox)
+            .values({
+              siteId: site.id,
+              submissionId: sub!.id,
+              deliveryMode: 'demo',
+              testRecipientId: recipientIds[0]!,
+              recipientEmail: qaEmail,
+              status: 'pending',
+              maxAttempts: 5,
+              nextAttemptAt: currentTime,
+              createdAt,
+              updatedAt: createdAt,
+              payload: { referenceId: refId },
+            })
+            .returning();
+
+          insertedRows.push(outboxRow!);
+        }
+
+        const warnSpy = vi.fn();
+        const logger: OutboxLogger = { ...makeSilentLogger(), warn: warnSpy };
+        const { client: resend, sendEmail } = makeResendMock(async () => {
+          // Simulate slow first Resend call pushing wall clock past the 5s batch lease
+          currentTime = new Date(currentTime.getTime() + 6_000);
+          return { ok: true, messageId: 're_batch_row_1' };
+        });
+
+        const worker = trackWorker(
+          createOutboxWorker({
+            db: handle.db,
+            env: makeTestEnv(),
+            resend,
+            logger,
+            batchSize: 4,
+            leaseMs: 5_000,
+            now,
+          }),
+        );
+
+        const summary = await worker.drainOnce();
+        expect(worker.hasPendingTimer()).toBe(true);
+        // Stop immediately so the scheduled wake timer cannot fire while inspecting DB state
+        await worker.stop(5_000);
+
+        expect(sendEmail).toHaveBeenCalledTimes(1);
+        expect(summary.claimed).toBe(2);
+        expect(summary.sent).toBe(1);
+
+        const sentOutboxId = sendEmail.mock.calls[0]?.[0].idempotencyKey;
+        expect(sentOutboxId).toBe(insertedRows[0]!.id);
+
+        const [row1After] = await handle.db
+          .select()
+          .from(notificationOutbox)
+          .where(eq(notificationOutbox.id, insertedRows[0]!.id));
+        const [row2After] = await handle.db
+          .select()
+          .from(notificationOutbox)
+          .where(eq(notificationOutbox.id, insertedRows[1]!.id));
+
+        expect(row1After?.status).toBe('sent');
+        expect(row1After?.providerMessageId).toBe('re_batch_row_1');
+
+        expect(row2After?.status).not.toBe('sent');
+        expect(row2After?.status).toBe('processing');
+        expect(row2After?.providerMessageId).toBeNull();
+        expect(row2After?.attempts).toBe(0);
+
+        expect(warnSpy).toHaveBeenCalledWith(
+          {
+            outboxId: insertedRows[1]!.id,
+            siteId: site.id,
+            submissionId: insertedRows[1]!.submissionId,
+            deliveryMode: 'demo',
+          },
+          'Skipping outbox delivery because worker lease expired',
+        );
+      });
+
+      it('cancels queued live outbox row on pre-send re-check when sites.notificationEmail rotates before delivery', async () => {
+        const suffix = uniqueSuffix();
+        const origin = `https://rotate-email-${suffix}.example.test`;
+        const oldOwnerEmail = `old-owner-${suffix}@example.test`;
+        const newOwnerEmail = `new-owner-${suffix}@example.test`;
+
+        const { site } = await createSiteFixture({
+          slug: `rotate-${suffix}`,
+          name: 'Notification Rotation Live Site',
+          referencePrefix: makePrefix('E', suffix),
+          origin,
+          mode: 'live',
+          notificationEmail: oldOwnerEmail,
+          liveEnabledAt: new Date(),
+        });
+
+        const prodEnv = makeProdEnv();
+        const { verifier } = makeTurnstileMock();
+        const { client: resend, sendEmail } = makeResendMock();
+        const { app } = await mountApp({
+          env: prodEnv,
+          turnstile: verifier,
+          resend,
+          outboxWorker: makeNoopWorker(),
+        });
+
+        const submitRes = await app.inject({
+          method: 'POST',
+          url: `/v1/forms/${site.slug}/submissions`,
+          headers: {
+            origin,
+            'content-type': 'application/json',
+            'idempotency-key': `idem-rotate-${suffix}`,
+          },
+          payload: validSubmissionBody(),
+        });
+        expect(submitRes.statusCode).toBe(200);
+
+        // Rotate sites.notificationEmail via Admin API before the outbox drains
+        const patchRes = await app.inject({
+          method: 'PATCH',
+          url: `/v1/admin/sites/${site.slug}`,
+          headers: {
+            authorization: `Bearer ${prodEnv.adminApiKey}`,
+            'content-type': 'application/json',
+          },
+          payload: {
+            notificationEmail: newOwnerEmail,
+          },
+        });
+        expect(patchRes.statusCode).toBe(200);
+
+        const worker = trackWorker(
+          createOutboxWorker({
+            db: handle.db,
+            env: prodEnv,
+            resend,
+            logger: makeSilentLogger(),
+          }),
+        );
+
+        const summary = await worker.drainOnce();
+        expect(sendEmail).not.toHaveBeenCalled();
+        expect(summary.cancelled).toBe(1);
+        expect(summary.sent).toBe(0);
+
+        const outboxRows = await handle.db
+          .select()
+          .from(notificationOutbox)
+          .where(eq(notificationOutbox.siteId, site.id));
+        expect(outboxRows).toHaveLength(1);
+        expect(outboxRows[0]?.status).toBe('cancelled');
+        expect(outboxRows[0]?.leasedUntil).toBeNull();
+        expect(outboxRows[0]?.sentAt).toBeNull();
+        expect(outboxRows[0]?.lastError).toMatch(/notification email/i);
+        expect(outboxRows[0]?.lastError).not.toContain(oldOwnerEmail);
+        expect(outboxRows[0]?.lastError).not.toContain(newOwnerEmail);
+        expect(worker.hasPendingTimer()).toBe(false);
+      });
+
+      it('survives a multi-hour Resend outage with default 10-attempt backoff and only dead-letters after spanning > 4.5 hours', async () => {
+        const suffix = uniqueSuffix();
+        const origin = `https://outage-${suffix}.example.test`;
+        const qaEmail = `qa-outage-${suffix}@example.test`;
+        const { site } = await createSiteFixture({
+          slug: `outage-${suffix}`,
+          name: 'Multi-Hour Outage Site',
+          referencePrefix: makePrefix('O', suffix),
+          origin,
+          recipients: [{ email: qaEmail }],
+        });
+
+        const outageStart = new Date('2026-06-15T12:00:00.000Z');
+        let currentTime = new Date(outageStart.getTime());
+        const now = () => currentTime;
+
+        const env = makeTestEnv({ SUBMISSION_DEDUP_WINDOW_MS: '0' });
+        const { verifier } = makeTurnstileMock();
+        const { client: resend, sendEmail } = makeResendMock();
+
+        const { app } = await mountApp({
+          env,
+          turnstile: verifier,
+          resend,
+          outboxWorker: makeNoopWorker(),
+          now,
+        });
+
+        // Part 1: Submission survives 7 consecutive retryable 503s (> 3 hours) and recovers on attempt 8
+        const submit1 = await app.inject({
+          method: 'POST',
+          url: `/v1/forms/${site.slug}/submissions`,
+          headers: {
+            origin,
+            'content-type': 'application/json',
+            'idempotency-key': `idem-outage-recover-${suffix}`,
+          },
+          payload: validSubmissionBody({ notes: 'Recover after multi-hour outage' }),
+        });
+        expect(submit1.statusCode).toBe(200);
+
+        const [row1] = await handle.db
+          .select()
+          .from(notificationOutbox)
+          .where(eq(notificationOutbox.siteId, site.id));
+        expect(row1).toBeDefined();
+        expect(row1!.maxAttempts).toBe(DEFAULT_OUTBOX_MAX_ATTEMPTS);
+        expect(row1!.maxAttempts).toBe(10);
+
+        for (let i = 0; i < 7; i += 1) {
+          sendEmail.mockResolvedValueOnce({
+            ok: false,
+            retryable: true,
+            statusCode: 503,
+            error: 'Resend API temporary failure (HTTP 503).',
+          });
+        }
+        sendEmail.mockResolvedValueOnce({
+          ok: true,
+          messageId: 're_recovered_after_outage',
+        });
+
+        const worker = trackWorker(
+          createOutboxWorker({
+            db: handle.db,
+            env,
+            resend,
+            logger: makeSilentLogger(),
+            now,
+            random: () => 0.5,
+          }),
+        );
+
+        for (let attempt = 1; attempt <= 7; attempt += 1) {
+          const drain = await worker.drainOnce();
+          expect(drain.retried).toBe(1);
+          expect(drain.deadLettered).toBe(0);
+
+          const [afterFail] = await handle.db
+            .select()
+            .from(notificationOutbox)
+            .where(eq(notificationOutbox.id, row1!.id));
+          expect(afterFail?.status).toBe('pending');
+          expect(afterFail?.attempts).toBe(attempt);
+          expect(worker.hasPendingTimer()).toBe(true);
+
+          const elapsedNextMs = afterFail!.nextAttemptAt.getTime() - outageStart.getTime();
+          if (attempt === 5) {
+            // Well past the old 75s ceiling (> 60 minutes elapsed) and still pending
+            expect(elapsedNextMs).toBeGreaterThan(60 * 60_000);
+          }
+          if (attempt === 7) {
+            // > 3 hours elapsed and still pending
+            expect(elapsedNextMs).toBeGreaterThan(3 * 3_600_000);
+          }
+
+          currentTime = new Date(afterFail!.nextAttemptAt.getTime());
+        }
+
+        // Attempt 8 (~3+ hours after capture): Resend recovers
+        const recoverDrain = await worker.drainOnce();
+        expect(recoverDrain.sent).toBe(1);
+        expect(recoverDrain.retried).toBe(0);
+
+        const [recoveredRow] = await handle.db
+          .select()
+          .from(notificationOutbox)
+          .where(eq(notificationOutbox.id, row1!.id));
+        expect(recoveredRow?.status).toBe('sent');
+        expect(recoveredRow?.attempts).toBe(8);
+        expect(recoveredRow?.providerMessageId).toBe('re_recovered_after_outage');
+        expect(recoveredRow?.leasedUntil).toBeNull();
+        expect(recoveredRow?.lastError).toBeNull();
+        expect(worker.hasPendingTimer()).toBe(false);
+
+        // Part 2: A second outbox row failing all 10 attempts dead-letters ONLY after > 4.5h (18,030,000 ms)
+        const outage2Start = new Date(currentTime.getTime() + 60_000);
+        currentTime = new Date(outage2Start.getTime());
+
+        const submit2 = await app.inject({
+          method: 'POST',
+          url: `/v1/forms/${site.slug}/submissions`,
+          headers: {
+            origin,
+            'content-type': 'application/json',
+            'idempotency-key': `idem-outage-dead-${suffix}`,
+          },
+          payload: validSubmissionBody({ notes: 'Exhaust all 10 attempts' }),
+        });
+        expect(submit2.statusCode).toBe(200);
+
+        const allOutboxRows = await handle.db
+          .select()
+          .from(notificationOutbox)
+          .where(eq(notificationOutbox.siteId, site.id));
+        const row2 = allOutboxRows.find((r) => r.id !== row1!.id);
+        expect(row2).toBeDefined();
+        expect(row2!.maxAttempts).toBe(DEFAULT_OUTBOX_MAX_ATTEMPTS);
+
+        sendEmail.mockResolvedValue({
+          ok: false,
+          retryable: true,
+          statusCode: 503,
+          error: 'Resend API temporary failure (HTTP 503).',
+        });
+
+        for (let attempt = 1; attempt <= DEFAULT_OUTBOX_MAX_ATTEMPTS; attempt += 1) {
+          const drain = await worker.drainOnce();
+          const [afterAttempt] = await handle.db
+            .select()
+            .from(notificationOutbox)
+            .where(eq(notificationOutbox.id, row2!.id));
+
+          if (attempt < DEFAULT_OUTBOX_MAX_ATTEMPTS) {
+            expect(drain.retried).toBe(1);
+            expect(drain.deadLettered).toBe(0);
+            expect(afterAttempt?.status).toBe('pending');
+            expect(afterAttempt?.attempts).toBe(attempt);
+            expect(worker.hasPendingTimer()).toBe(true);
+            currentTime = new Date(afterAttempt!.nextAttemptAt.getTime());
+          } else {
+            expect(drain.retried).toBe(0);
+            expect(drain.deadLettered).toBe(1);
+            expect(afterAttempt?.status).toBe('dead_letter');
+            expect(afterAttempt?.attempts).toBe(DEFAULT_OUTBOX_MAX_ATTEMPTS);
+            expect(afterAttempt?.leasedUntil).toBeNull();
+            expect(afterAttempt?.lastError).toContain('503');
+            expect(worker.hasPendingTimer()).toBe(false);
+          }
+        }
+
+        const totalDeadLetterSpanMs = currentTime.getTime() - outage2Start.getTime();
+        expect(totalDeadLetterSpanMs).toBe(18_030_000);
+        expect(totalDeadLetterSpanMs).toBeGreaterThan(4.5 * 3_600_000);
+      });
+    });
+
+    // -----------------------------------------------------------------------
+    // 6. Production Logger PII Sanitization on Unhandled Postgres/Drizzle Errors
+    // -----------------------------------------------------------------------
+    describe('Production logger PII sanitization on unhandled Postgres/Drizzle errors', () => {
+      it('sanitizes real Postgres/Drizzle query errors in Fastify Pino JSON logs with zero customer PII leakage', async () => {
+        const suffix = uniqueSuffix();
+        const origin = `https://pii-log-${suffix}.example.test`;
+        const { site } = await createSiteFixture({
+          slug: `pii-log-${suffix}`,
+          name: 'PII Logger Sanitization Site',
+          referencePrefix: makePrefix('L', suffix),
+          origin,
+          recipients: [{ email: `qa-pii-log-${suffix}@example.test` }],
+        });
+
+        const pii = {
+          customerName: `Morgan Vance-Sentinel-${suffix}`,
+          customerContact: `+1-214-555-${suffix.slice(0, 4)}`,
+          customerEmail: `morgan.vance.pii.${suffix}@example.test`,
+          notes: `Gate code 918273 VIN 5YJ3E1EA1PF${suffix}`,
+          userAgent: `PrivateSubmissionAgent/7.42-${suffix}`,
+        };
+
+        const logLines: string[] = [];
+        const loggerOpts = buildLoggerOptions({
+          nodeEnv: 'production',
+          isLocalDevOrTest: false,
+          logLevel: 'error',
+        });
+        expect(typeof loggerOpts).toBe('object');
+        if (typeof loggerOpts !== 'object' || loggerOpts === null) {
+          throw new Error('Expected Fastify/Pino logger options object');
+        }
+
+        const app = Fastify({
+          logger: {
+            ...loggerOpts,
+            stream: {
+              write(msg: string) {
+                logLines.push(msg);
+              },
+            },
+          },
+        });
+
+        app.setErrorHandler((err: FastifyError, request, reply) => {
+          request.log.error({ err }, 'Unhandled server error');
+          return reply.code(500).send({
+            ok: false,
+            message: 'Something went wrong while processing your request. Please try again.',
+          });
+        });
+
+        const env = makeTestEnv({ SUBMISSION_DEDUP_WINDOW_MS: '0' });
+        const { verifier } = makeTurnstileMock();
+        await registerFormsRoutes(app, {
+          db: handle.db,
+          env,
+          originRegistry: createOriginRegistry({ db: handle.db, env }),
+          turnstile: verifier,
+          outboxWorker: makeNoopWorker(),
+        });
+
+        const triggerFnName = `test_fail_pii_${suffix}`;
+        const triggerName = `trg_fail_pii_${suffix}`;
+
+        await handle.pool.query(`
+          CREATE OR REPLACE FUNCTION public.${triggerFnName}() RETURNS trigger AS $$
+          BEGIN
+            IF NEW.site_id = '${site.id}'::uuid THEN
+              RAISE EXCEPTION 'simulated submissions constraint failure'
+                USING ERRCODE = '23514',
+                      TABLE = 'submissions',
+                      CONSTRAINT = 'submissions_pii_test_chk',
+                      DETAIL = 'Key (customer_email, customer_contact, notes)=(' || COALESCE(NEW.customer_email, '') || ', ' || NEW.customer_contact || ', ' || COALESCE(NEW.notes, '') || ') failed check',
+                      HINT = 'Submitted by ' || NEW.customer_name || ' via ' || COALESCE(NEW.user_agent, '');
+            END IF;
+            RETURN NEW;
+          END;
+          $$ LANGUAGE plpgsql;
+        `);
+        await handle.pool.query(`
+          CREATE TRIGGER ${triggerName}
+          BEFORE INSERT ON public.submissions
+          FOR EACH ROW
+          EXECUTE FUNCTION public.${triggerFnName}();
+        `);
+
+        try {
+          const res = await app.inject({
+            method: 'POST',
+            url: `/v1/forms/${site.slug}/submissions`,
+            headers: {
+              origin,
+              'content-type': 'application/json',
+              'idempotency-key': `idem-pii-log-${suffix}`,
+              'user-agent': pii.userAgent,
+            },
+            payload: validSubmissionBody({
+              customerName: pii.customerName,
+              customerContact: pii.customerContact,
+              customerEmail: pii.customerEmail,
+              notes: pii.notes,
+            }),
+          });
+
+          expect(res.statusCode).toBe(500);
+          expect(res.json()).toEqual({
+            ok: false,
+            message: 'Something went wrong while processing your request. Please try again.',
+          });
+
+          expect(logLines.length).toBeGreaterThanOrEqual(1);
+          const combinedLogs = logLines.join('\n');
+
+          for (const sentinel of Object.values(pii)) {
+            expect(res.body).not.toContain(sentinel);
+            expect(combinedLogs).not.toContain(sentinel);
+          }
+          expect(combinedLogs).not.toContain('Failed query');
+          expect(combinedLogs).not.toContain('params:');
+          expect(combinedLogs).not.toContain('Key (customer_email');
+          expect(combinedLogs).not.toContain('DETAIL');
+
+          const parsedLogs = logLines.map((line) => JSON.parse(line) as Record<string, unknown>);
+          const unhandledEntry = parsedLogs.find((entry) => entry.msg === 'Unhandled server error');
+          expect(unhandledEntry).toBeDefined();
+
+          const serializedErr = unhandledEntry?.err as Record<string, unknown>;
+          expect(serializedErr.type).toBe('DrizzleQueryError');
+          expect(serializedErr.message).toBe('Database query failed');
+          expect(serializedErr.query).toBeUndefined();
+          expect(serializedErr.params).toBeUndefined();
+
+          const cause = serializedErr.cause as Record<string, unknown>;
+          expect(cause.code).toBe('23514');
+          expect(cause.table).toBe('submissions');
+          expect(cause.constraint).toBe('submissions_pii_test_chk');
+          expect(cause.detail).toBeUndefined();
+          expect(cause.hint).toBeUndefined();
+          expect(cause.where).toBeUndefined();
+          expect(cause.internalQuery).toBeUndefined();
+          expect(cause.parameters).toBeUndefined();
+
+          const persistedSubs = await handle.db
+            .select()
+            .from(submissions)
+            .where(eq(submissions.siteId, site.id));
+          expect(persistedSubs).toHaveLength(0);
+        } finally {
+          await app.close().catch(() => {});
+          await handle.pool.query(`DROP TRIGGER IF EXISTS ${triggerName} ON public.submissions;`);
           await handle.pool.query(`DROP FUNCTION IF EXISTS public.${triggerFnName}();`);
         }
       });

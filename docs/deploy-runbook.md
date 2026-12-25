@@ -416,11 +416,11 @@ psql "$(neon connection-string br-wandering-waterfall-blik1abu \
 
 ### Step 1.6: Seed Demo Sites & Single Demo Recipient (`DEMO_RECIPIENT_EMAIL`)
 
-Run the idempotent Step 2 seed script via a one-off dyno, passing `DEMO_RECIPIENT_EMAIL` inline so no personal email address is ever committed to git or stored permanently in config vars:
+Run the idempotent Step 2 seed script via a one-off dyno, passing `DEMO_RECIPIENT_EMAIL` via `-e` in the one-off dyno's environment (rather than the dyno command string) so no personal email address is ever committed to git, stored permanently in config vars, or recorded in Heroku runtime logs (which log only `node dist/db/seed.js`):
 
 ```bash
-heroku run -a hwaqar-api-staging -- \
-  env DEMO_RECIPIENT_EMAIL='<internal-demo-email>' node dist/db/seed.js
+heroku run -a hwaqar-api-staging \
+  -e "DEMO_RECIPIENT_EMAIL=<internal-demo-email>" -- node dist/db/seed.js
 ```
 
 *(Tip: set `read -r DEMO_EMAIL` in your shell or prefix with a space when `HISTCONTROL=ignorespace` is enabled to keep the address out of local shell history.)*
@@ -682,8 +682,8 @@ Confirm `[db:migrate] Migrations applied successfully`, `web.1: up`, `Multi-site
 ### Step 2.6: Seed Production Demo Sites & Single Demo Recipient
 
 ```bash
-heroku run -a hwaqar-api-prod -- \
-  env DEMO_RECIPIENT_EMAIL='<internal-demo-email>' node dist/db/seed.js
+heroku run -a hwaqar-api-prod \
+  -e "DEMO_RECIPIENT_EMAIL=<internal-demo-email>" -- node dist/db/seed.js
 ```
 
 ### Step 2.7: Disable Maintenance Mode, Verify Production & Unset Legacy Keys
@@ -756,7 +756,7 @@ Use Option 1 when the failure is an obvious, fast-to-fix issue (for example: `DA
 2. **If you ran `heroku config:set` while the `v1` slug was still active, MUST re-run the idempotent `DROP` transaction from Step 1.4 (staging) or Step 2.4 (production)** and verify `0 rows` for both tables and enums in `public` before re-deploying Step 2!
 3. Re-trigger the Step 2 deploy (or `heroku pipelines:promote` for production) so `release: npm run release` runs Step 2's `node dist/db/migrate.js` cleanly onto the empty database.
 4. Confirm `heroku releases:output -a <app>` prints `[db:migrate] Migrations applied successfully`, all 5 `REQUIRED_TABLES` exist in Neon (with 0 legacy tables/enums), and `heroku ps -a <app>` shows `web.1: up`.
-5. Run the demo seed (`heroku run -a <app> -- env DEMO_RECIPIENT_EMAIL='<internal-demo-email>' node dist/db/seed.js`), turn `heroku maintenance:off -a <app>`, and run the full smoke tests.
+5. Run the demo seed (`heroku run -a <app> -e "DEMO_RECIPIENT_EMAIL=<internal-demo-email>" -- node dist/db/seed.js`), turn `heroku maintenance:off -a <app>`, and run the full smoke tests.
 
 ### Option 2 — Full Rollback to Legacy `v1` via Pre-Drop Snapshot
 
