@@ -10,6 +10,12 @@ import {
   parseEnv,
   type AppEnv,
 } from '../../src/lib/env.js';
+import {
+  createOriginBodySchema,
+  createSiteBodySchema,
+  deadLetterQuerySchema,
+  patchSiteBodySchema,
+} from '../../src/modules/admin/schemas.js';
 import type {
   OutboxWorker,
   ResendClient,
@@ -796,6 +802,41 @@ describe('route-split CORS and health isolation (mocked v1 app, zero Postgres)',
       }
 
       expect(selectSpy).toHaveBeenCalledTimes(0);
+    });
+
+    it('accepts omitted optional keys on admin Zod v4 schemas cleanly', () => {
+      const created = createSiteBodySchema.safeParse({
+        slug: 'apex-studio',
+        name: 'Apex Studio',
+        timezone: 'America/Chicago',
+        referencePrefix: 'APX',
+      });
+      expect(created.success).toBe(true);
+      if (created.success) {
+        expect(created.data.notificationEmail).toBeNull();
+        expect(created.data.demoEmailDailyLimit).toBe(10);
+        expect(created.data.enabledModules).toEqual(['forms']);
+      }
+
+      const patched = patchSiteBodySchema.safeParse({ name: 'Renamed Studio' });
+      expect(patched.success).toBe(true);
+      if (patched.success) {
+        expect(patched.data.notificationEmail).toBeUndefined();
+      }
+
+      const emptyQuery = deadLetterQuerySchema.safeParse({});
+      expect(emptyQuery.success).toBe(true);
+      if (emptyQuery.success) {
+        expect(emptyQuery.data).toEqual({ limit: 50, siteSlug: undefined });
+      }
+
+      const originValid = createOriginBodySchema.safeParse({
+        origin: 'HTTPS://Demo.Example.COM/',
+      });
+      expect(originValid.success).toBe(true);
+      if (originValid.success) {
+        expect(originValid.data.origin).toBe('https://demo.example.com');
+      }
     });
   });
 });

@@ -84,14 +84,16 @@ function parseNullableEmailInput(
 }
 
 const createNotificationEmailSchema = z
-  .union([z.string(), z.null(), z.undefined()])
+  .union([z.string(), z.null()])
+  .optional()
   .transform((value, ctx): string | null => {
     const parsed = parseNullableEmailInput(value, ctx);
     return parsed === undefined ? null : parsed;
   });
 
 const patchNotificationEmailSchema = z
-  .union([z.string(), z.null(), z.undefined()])
+  .union([z.string(), z.null()])
+  .optional()
   .transform((value, ctx): string | null | undefined => parseNullableEmailInput(value, ctx));
 
 export const createSiteBodySchema = z
@@ -181,7 +183,8 @@ export const createOriginBodySchema = z
   .strict();
 
 const deadLetterLimitSchema = z
-  .union([z.number(), z.string(), z.undefined()])
+  .union([z.number(), z.string()])
+  .optional()
   .transform((value, ctx): number => {
     if (value === undefined) return 50;
     if (typeof value === 'string') {
@@ -215,7 +218,8 @@ const deadLetterLimitSchema = z
   });
 
 const deadLetterSiteSlugSchema = z
-  .union([z.string(), z.undefined()])
+  .string()
+  .optional()
   .transform((value, ctx): string | undefined => {
     if (value === undefined) return undefined;
     const trimmed = value.trim();
