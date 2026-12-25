@@ -1,147 +1,88 @@
 import { sql } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import type { AppDatabase } from '../db/client.js';
-import type { OriginAllowlistCache } from '../lib/cors.js';
+import { REQUIRED_TABLES } from '../db/schema.js';
+import { createBearerAuthPreHandler } from '../lib/admin-auth.js';
 import type { AppEnv } from '../lib/env.js';
-import { listNiches } from '../niches/registry.js';
 
 export interface HealthRouteDeps {
-  db: AppDatabase;
-  env: Pick<
-    AppEnv,
-    | 'nodeEnv'
-    | 'appEnv'
-    | 'allowLiveDelivery'
-    | 'discordSandboxWebhookUrl'
-    | 'discordInternalAuditWebhookUrl'
-    | 'secretsKeyring'
-    | 'usedDevSecretFallback'
-  >;
-  originCache: OriginAllowlistCache;
+  db: Pick<AppDatabase, 'execute'>;
+  env: Pick<AppEnv, 'healthReadyToken'>;
 }
 
-type ServiceStatus = 'ok' | 'degraded' | 'down';
+const READINESS_QUERY = sql.join(
+  [
+    sql`SELECT 1 AS alive`,
+    ...REQUIRED_TABLES.map((table) => {
+      if (!/^[a-z_]+$/.test(table)) {
+        throw new Error(`Invalid required table identifier: ${table}`);
+      }
+      return sql.raw(`(to_regclass('public.${table}') IS NOT NULL) AS "${table}"`);
+    }),
+  ],
+  sql`, `,
+);
+
+type ReadinessRow = Record<string, unknown>;
 
 export function registerHealthRoutes(app: FastifyInstance, deps: HealthRouteDeps): void {
-  const { db, env, originCache } = deps;
-
-  const buildLivenessPayload = () => ({
-    ok: true,
-    status: 'ok' as const,
-    service: 'hwaqar-backend',
-    environment: env.appEnv,
-    uptimeSeconds: Math.floor(process.uptime()),
-    timestamp: new Date().toISOString(),
-  });
+  const { db, env } = deps;
+  const requireHealthReadyAuth = createBearerAuthPreHandler(env.healthReadyToken);
 
   app.get('/health', async (_request, reply) => {
-    const dbStart = performance.now();
-    let databaseStatus: ServiceStatus = 'ok';
-    let databaseLatencyMs = 0;
-    let schemaReady = false;
-    let tenantsStatus: ServiceStatus = 'ok';
-
-    try {
-      await db.execute(
-        sql`SELECT 1, EXISTS (SELECT 1 FROM niches LIMIT 1) AS has_niches, EXISTS (SELECT 1 FROM tenants LIMIT 1) AS has_tenants, EXISTS (SELECT 1 FROM tenant_domains LIMIT 1) AS has_domains`,
-      );
-      databaseLatencyMs = Math.round(performance.now() - dbStart);
-      schemaReady = true;
-    } catch (err) {
-      databaseLatencyMs = Math.round(performance.now() - dbStart);
-      databaseStatus = 'down';
-      tenantsStatus = 'down';
-      app.log.error({ err }, 'Health database/schema check failed');
-    }
-
-    let corsStatus: ServiceStatus = 'ok';
-    let allowlistReady = false;
-    if (databaseStatus === 'down') {
-      corsStatus = 'down';
-    } else {
-      try {
-        allowlistReady = await originCache.verifyReady();
-      } catch (err) {
-        corsStatus = 'down';
-        app.log.error({ err }, 'Health CORS allowlist check failed');
-      }
-    }
-
-    const encryptionStatus: ServiceStatus =
-      env.usedDevSecretFallback && env.nodeEnv !== 'test' ? 'degraded' : 'ok';
-
-    const services = {
-      api: {
-        status: 'ok' as ServiceStatus,
-        runtime: 'fastify',
-        nodeVersion: process.version,
-      },
-      database: {
-        status: databaseStatus,
-        latencyMs: databaseLatencyMs,
-      },
-      tenants: {
-        status: tenantsStatus,
-        registryNiches: listNiches().length,
-        schemaReady,
-      },
-      cors: {
-        status: corsStatus,
-        allowlistReady,
-      },
-      encryption: {
-        status: encryptionStatus,
-        algorithm: 'aes-256-gcm',
-        keyVersion: env.secretsKeyring.activeVersion,
-      },
-      notifications: {
-        status: 'ok' as ServiceStatus,
-        liveDeliveryEnabled: env.allowLiveDelivery,
-        sandboxWebhookConfigured: Boolean(env.discordSandboxWebhookUrl),
-        auditWebhookConfigured: Boolean(env.discordInternalAuditWebhookUrl),
-      },
-    };
-
-    const allCriticalHealthy =
-      databaseStatus === 'ok' && tenantsStatus === 'ok' && corsStatus === 'ok';
-    const hasDegraded = encryptionStatus === 'degraded';
-
-    if (!allCriticalHealthy) {
-      return reply.code(503).send({
-        ok: false,
-        status: 'degraded',
-        message: 'One or more critical services are unavailable.',
-        service: 'hwaqar-backend',
-        environment: env.appEnv,
-        uptimeSeconds: Math.floor(process.uptime()),
-        timestamp: new Date().toISOString(),
-        services,
-      });
-    }
-
+    reply.header('Cache-Control', 'no-store');
     return {
       ok: true,
-      status: hasDegraded ? 'degraded' : 'ok',
-      service: 'hwaqar-backend',
-      environment: env.appEnv,
-      uptimeSeconds: Math.floor(process.uptime()),
-      timestamp: new Date().toISOString(),
-      services,
+      status: 'ok' as const,
     };
   });
 
-  app.get('/healthz', async () => buildLivenessPayload());
+  app.get(
+    '/health/ready',
+    {
+      config: {
+        rateLimit: {
+          max: 30,
+          timeWindow: 60_000,
+        },
+      },
+      onSend: async (_request, reply, payload) => {
+        reply.header('Cache-Control', 'no-store');
+        return payload;
+      },
+      preHandler: requireHealthReadyAuth,
+    },
+    async (request, reply) => {
+      let row: ReadinessRow | undefined;
+      try {
+        const result = (await db.execute(READINESS_QUERY)) as unknown as {
+          rows?: ReadinessRow[];
+        };
+        row = Array.isArray(result?.rows) ? result.rows[0] : undefined;
+      } catch (err) {
+        request.log.error({ err }, 'Readiness database check failed');
+        return reply.code(503).send({
+          ok: false,
+          message: 'Database unavailable.',
+        });
+      }
 
-  app.get('/readyz', async (_request, reply) => {
-    try {
-      await db.execute(sql`SELECT 1`);
-      return { ok: true, db: 'ok' };
-    } catch (err) {
-      app.log.error({ err }, 'Readiness check failed');
-      return reply.code(503).send({
-        ok: false,
-        message: 'Database unavailable.',
-      });
-    }
-  });
+      const isAlive =
+        row !== undefined && (row.alive === 1 || row.alive === '1' || row.alive === true);
+      const allTablesReady = isAlive && REQUIRED_TABLES.every((table) => row?.[table] === true);
+
+      if (!allTablesReady) {
+        return reply.code(503).send({
+          ok: false,
+          message: 'Database schema is not ready.',
+        });
+      }
+
+      return {
+        ok: true,
+        status: 'ready' as const,
+        db: 'ok' as const,
+      };
+    },
+  );
 }

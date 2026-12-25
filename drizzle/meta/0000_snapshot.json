@@ -1,112 +1,202 @@
 {
-  "id": "ccbc1cb8-0637-411c-ac25-25f34bbf4402",
+  "id": "24c04048-2461-4ce5-a99e-e782a8896eb5",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
-    "public.audit_logs": {
-      "name": "audit_logs",
+    "public.notification_outbox": {
+      "name": "notification_outbox",
       "schema": "",
       "columns": {
         "id": {
           "name": "id",
-          "type": "bigint",
+          "type": "uuid",
           "primaryKey": true,
           "notNull": true,
-          "identity": {
-            "type": "always",
-            "name": "audit_logs_id_seq",
-            "schema": "public",
-            "increment": "1",
-            "startWith": "1",
-            "minValue": "1",
-            "maxValue": "9223372036854775807",
-            "cache": "1",
-            "cycle": false
-          }
+          "default": "gen_random_uuid()"
         },
-        "occurred_at": {
-          "name": "occurred_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "actor_type": {
-          "name": "actor_type",
-          "type": "audit_actor_type",
-          "typeSchema": "public",
+        "site_id": {
+          "name": "site_id",
+          "type": "uuid",
           "primaryKey": false,
           "notNull": true
         },
-        "actor_id": {
-          "name": "actor_id",
+        "submission_id": {
+          "name": "submission_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "delivery_mode": {
+          "name": "delivery_mode",
           "type": "text",
           "primaryKey": false,
           "notNull": true
         },
-        "tenant_id": {
-          "name": "tenant_id",
+        "test_recipient_id": {
+          "name": "test_recipient_id",
           "type": "uuid",
           "primaryKey": false,
           "notNull": false
         },
-        "action": {
-          "name": "action",
+        "recipient_email": {
+          "name": "recipient_email",
           "type": "text",
           "primaryKey": false,
           "notNull": true
         },
-        "target_type": {
-          "name": "target_type",
+        "provider": {
+          "name": "provider",
           "type": "text",
           "primaryKey": false,
-          "notNull": true
+          "notNull": true,
+          "default": "'resend'"
         },
-        "target_id": {
-          "name": "target_id",
+        "status": {
+          "name": "status",
           "type": "text",
           "primaryKey": false,
-          "notNull": true
+          "notNull": true,
+          "default": "'pending'"
         },
-        "changes": {
-          "name": "changes",
+        "payload": {
+          "name": "payload",
           "type": "jsonb",
           "primaryKey": false,
           "notNull": true,
           "default": "'{}'::jsonb"
         },
-        "reason": {
-          "name": "reason",
+        "attempts": {
+          "name": "attempts",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "max_attempts": {
+          "name": "max_attempts",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 5
+        },
+        "next_attempt_at": {
+          "name": "next_attempt_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "leased_until": {
+          "name": "leased_until",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "provider_message_id": {
+          "name": "provider_message_id",
           "type": "text",
           "primaryKey": false,
           "notNull": false
         },
-        "request_id": {
-          "name": "request_id",
+        "last_error": {
+          "name": "last_error",
           "type": "text",
           "primaryKey": false,
           "notNull": false
         },
-        "ip_hash": {
-          "name": "ip_hash",
-          "type": "text",
+        "sent_at": {
+          "name": "sent_at",
+          "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
         }
       },
       "indexes": {
-        "audit_logs_tenant_occurred_idx": {
-          "name": "audit_logs_tenant_occurred_idx",
+        "notification_outbox_submission_recipient_uidx": {
+          "name": "notification_outbox_submission_recipient_uidx",
           "columns": [
             {
-              "expression": "tenant_id",
+              "expression": "submission_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
             },
             {
-              "expression": "occurred_at",
+              "expression": "recipient_email",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "notification_outbox_pending_due_idx": {
+          "name": "notification_outbox_pending_due_idx",
+          "columns": [
+            {
+              "expression": "next_attempt_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"notification_outbox\".\"status\" = 'pending'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "notification_outbox_processing_lease_idx": {
+          "name": "notification_outbox_processing_lease_idx",
+          "columns": [
+            {
+              "expression": "leased_until",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"notification_outbox\".\"status\" = 'processing'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "notification_outbox_site_mode_created_idx": {
+          "name": "notification_outbox_site_mode_created_idx",
+          "columns": [
+            {
+              "expression": "site_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "delivery_mode",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -117,17 +207,183 @@
           "method": "btree",
           "with": {}
         },
-        "audit_logs_action_occurred_idx": {
-          "name": "audit_logs_action_occurred_idx",
+        "notification_outbox_demo_created_idx": {
+          "name": "notification_outbox_demo_created_idx",
           "columns": [
             {
-              "expression": "action",
+              "expression": "created_at",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
-            },
+            }
+          ],
+          "isUnique": false,
+          "where": "\"notification_outbox\".\"delivery_mode\" = 'demo'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "notification_outbox_dead_letter_idx": {
+          "name": "notification_outbox_dead_letter_idx",
+          "columns": [
             {
-              "expression": "occurred_at",
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"notification_outbox\".\"status\" = 'dead_letter'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "notification_outbox_site_id_sites_id_fk": {
+          "name": "notification_outbox_site_id_sites_id_fk",
+          "tableFrom": "notification_outbox",
+          "tableTo": "sites",
+          "columnsFrom": [
+            "site_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "restrict",
+          "onUpdate": "no action"
+        },
+        "notification_outbox_site_submission_mode_fk": {
+          "name": "notification_outbox_site_submission_mode_fk",
+          "tableFrom": "notification_outbox",
+          "tableTo": "submissions",
+          "columnsFrom": [
+            "site_id",
+            "submission_id",
+            "delivery_mode"
+          ],
+          "columnsTo": [
+            "site_id",
+            "id",
+            "mode_at_capture"
+          ],
+          "onDelete": "restrict",
+          "onUpdate": "restrict"
+        },
+        "notification_outbox_site_test_recipient_fk": {
+          "name": "notification_outbox_site_test_recipient_fk",
+          "tableFrom": "notification_outbox",
+          "tableTo": "test_recipients",
+          "columnsFrom": [
+            "site_id",
+            "test_recipient_id",
+            "recipient_email"
+          ],
+          "columnsTo": [
+            "site_id",
+            "id",
+            "email"
+          ],
+          "onDelete": "restrict",
+          "onUpdate": "restrict"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "notification_outbox_delivery_mode_chk": {
+          "name": "notification_outbox_delivery_mode_chk",
+          "value": "\"notification_outbox\".\"delivery_mode\" IN ('demo', 'live')"
+        },
+        "notification_outbox_recipient_email_chk": {
+          "name": "notification_outbox_recipient_email_chk",
+          "value": "\"notification_outbox\".\"recipient_email\" = lower(btrim(\"notification_outbox\".\"recipient_email\")) AND char_length(\"notification_outbox\".\"recipient_email\") <= 254 AND \"notification_outbox\".\"recipient_email\" !~ '\\.\\.' AND \"notification_outbox\".\"recipient_email\" ~ '^[^[:space:]@,]+@[^[:space:]@,]+\\.[^[:space:]@,]+$'"
+        },
+        "notification_outbox_provider_chk": {
+          "name": "notification_outbox_provider_chk",
+          "value": "\"notification_outbox\".\"provider\" IN ('resend')"
+        },
+        "notification_outbox_status_chk": {
+          "name": "notification_outbox_status_chk",
+          "value": "\"notification_outbox\".\"status\" IN ('pending', 'processing', 'sent', 'dead_letter', 'cancelled')"
+        },
+        "notification_outbox_payload_obj_chk": {
+          "name": "notification_outbox_payload_obj_chk",
+          "value": "jsonb_typeof(\"notification_outbox\".\"payload\") = 'object'"
+        },
+        "notification_outbox_demo_recipient_chk": {
+          "name": "notification_outbox_demo_recipient_chk",
+          "value": "(\"notification_outbox\".\"delivery_mode\" = 'demo' AND \"notification_outbox\".\"test_recipient_id\" IS NOT NULL) OR (\"notification_outbox\".\"delivery_mode\" = 'live' AND \"notification_outbox\".\"test_recipient_id\" IS NULL)"
+        },
+        "notification_outbox_attempts_chk": {
+          "name": "notification_outbox_attempts_chk",
+          "value": "\"notification_outbox\".\"attempts\" >= 0 AND \"notification_outbox\".\"max_attempts\" BETWEEN 1 AND 20 AND \"notification_outbox\".\"attempts\" <= \"notification_outbox\".\"max_attempts\""
+        },
+        "notification_outbox_lease_chk": {
+          "name": "notification_outbox_lease_chk",
+          "value": "\"notification_outbox\".\"status\" <> 'processing' OR \"notification_outbox\".\"leased_until\" IS NOT NULL"
+        },
+        "notification_outbox_sent_ts_chk": {
+          "name": "notification_outbox_sent_ts_chk",
+          "value": "(\"notification_outbox\".\"status\" = 'sent') = (\"notification_outbox\".\"sent_at\" IS NOT NULL)"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.site_origins": {
+      "name": "site_origins",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "site_id": {
+          "name": "site_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "origin": {
+          "name": "origin",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "site_origins_origin_uidx": {
+          "name": "site_origins_origin_uidx",
+          "columns": [
+            {
+              "expression": "origin",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "site_origins_site_id_idx": {
+          "name": "site_origins_site_id_idx",
+          "columns": [
+            {
+              "expression": "site_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -140,12 +396,12 @@
         }
       },
       "foreignKeys": {
-        "audit_logs_tenant_id_tenants_id_fk": {
-          "name": "audit_logs_tenant_id_tenants_id_fk",
-          "tableFrom": "audit_logs",
-          "tableTo": "tenants",
+        "site_origins_site_id_sites_id_fk": {
+          "name": "site_origins_site_id_sites_id_fk",
+          "tableFrom": "site_origins",
+          "tableTo": "sites",
           "columnsFrom": [
-            "tenant_id"
+            "site_id"
           ],
           "columnsTo": [
             "id"
@@ -158,19 +414,15 @@
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {
-        "audit_logs_action_format_chk": {
-          "name": "audit_logs_action_format_chk",
-          "value": "\"audit_logs\".\"action\" ~ '^[a-z_]+(\\.[a-z_]+)+$'"
-        },
-        "audit_logs_changes_obj_chk": {
-          "name": "audit_logs_changes_obj_chk",
-          "value": "jsonb_typeof(\"audit_logs\".\"changes\") = 'object'"
+        "site_origins_https_origin_chk": {
+          "name": "site_origins_https_origin_chk",
+          "value": "\"site_origins\".\"origin\" = lower(btrim(\"site_origins\".\"origin\")) AND char_length(\"site_origins\".\"origin\") <= 261 AND \"site_origins\".\"origin\" !~ '^https://[0-9]+(\\.[0-9]+){3}$' AND \"site_origins\".\"origin\" ~ '^https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$'"
         }
       },
       "isRLSEnabled": false
     },
-    "public.leads": {
-      "name": "leads",
+    "public.sites": {
+      "name": "sites",
       "schema": "",
       "columns": {
         "id": {
@@ -180,20 +432,192 @@
           "notNull": true,
           "default": "gen_random_uuid()"
         },
-        "tenant_id": {
-          "name": "tenant_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "niche_slug": {
-          "name": "niche_slug",
+        "slug": {
+          "name": "slug",
           "type": "text",
           "primaryKey": false,
           "notNull": true
         },
-        "site_slug": {
-          "name": "site_slug",
+        "name": {
+          "name": "name",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "mode": {
+          "name": "mode",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'demo'"
+        },
+        "timezone": {
+          "name": "timezone",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "reference_prefix": {
+          "name": "reference_prefix",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "notification_email": {
+          "name": "notification_email",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "enabled_modules": {
+          "name": "enabled_modules",
+          "type": "text[]",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "ARRAY['forms']::text[]"
+        },
+        "demo_email_daily_limit": {
+          "name": "demo_email_daily_limit",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 10
+        },
+        "live_enabled_at": {
+          "name": "live_enabled_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "sites_slug_uidx": {
+          "name": "sites_slug_uidx",
+          "columns": [
+            {
+              "expression": "slug",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "sites_reference_prefix_uidx": {
+          "name": "sites_reference_prefix_uidx",
+          "columns": [
+            {
+              "expression": "reference_prefix",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "sites_mode_idx": {
+          "name": "sites_mode_idx",
+          "columns": [
+            {
+              "expression": "mode",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "sites_slug_format_chk": {
+          "name": "sites_slug_format_chk",
+          "value": "\"sites\".\"slug\" ~ '^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$'"
+        },
+        "sites_name_nonempty_chk": {
+          "name": "sites_name_nonempty_chk",
+          "value": "\"sites\".\"name\" !~ '^[[:space:]]*$' AND char_length(\"sites\".\"name\") <= 160"
+        },
+        "sites_mode_chk": {
+          "name": "sites_mode_chk",
+          "value": "\"sites\".\"mode\" IN ('demo', 'live', 'disabled')"
+        },
+        "sites_timezone_format_chk": {
+          "name": "sites_timezone_format_chk",
+          "value": "\"sites\".\"timezone\" = 'UTC' OR \"sites\".\"timezone\" ~ '^[A-Z][A-Za-z_]+(/[A-Za-z0-9_+.-]+){1,2}$'"
+        },
+        "sites_ref_prefix_format_chk": {
+          "name": "sites_ref_prefix_format_chk",
+          "value": "\"sites\".\"reference_prefix\" ~ '^[A-Z0-9]{2,6}$'"
+        },
+        "sites_notification_email_chk": {
+          "name": "sites_notification_email_chk",
+          "value": "\"sites\".\"notification_email\" IS NULL OR (\"sites\".\"notification_email\" = lower(btrim(\"sites\".\"notification_email\")) AND char_length(\"sites\".\"notification_email\") <= 254 AND \"sites\".\"notification_email\" !~ '\\.\\.' AND \"sites\".\"notification_email\" ~ '^[^[:space:]@,]+@[^[:space:]@,]+\\.[^[:space:]@,]+$')"
+        },
+        "sites_enabled_modules_chk": {
+          "name": "sites_enabled_modules_chk",
+          "value": "\"sites\".\"enabled_modules\" <@ ARRAY['forms', 'calculators', 'bookings']::text[] AND cardinality(\"sites\".\"enabled_modules\") >= 1"
+        },
+        "sites_demo_email_daily_limit_chk": {
+          "name": "sites_demo_email_daily_limit_chk",
+          "value": "\"sites\".\"demo_email_daily_limit\" BETWEEN 1 AND 100"
+        },
+        "sites_live_requires_email_chk": {
+          "name": "sites_live_requires_email_chk",
+          "value": "\"sites\".\"mode\" <> 'live' OR \"sites\".\"notification_email\" IS NOT NULL"
+        },
+        "sites_live_requires_timestamp_chk": {
+          "name": "sites_live_requires_timestamp_chk",
+          "value": "\"sites\".\"mode\" <> 'live' OR \"sites\".\"live_enabled_at\" IS NOT NULL"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.submissions": {
+      "name": "submissions",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "site_id": {
+          "name": "site_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "form_type": {
+          "name": "form_type",
           "type": "text",
           "primaryKey": false,
           "notNull": true
@@ -204,18 +628,9 @@
           "primaryKey": false,
           "notNull": true
         },
-        "status": {
-          "name": "status",
-          "type": "lead_status",
-          "typeSchema": "public",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'new'"
-        },
-        "routing_mode_at_capture": {
-          "name": "routing_mode_at_capture",
-          "type": "routing_mode",
-          "typeSchema": "public",
+        "mode_at_capture": {
+          "name": "mode_at_capture",
+          "type": "text",
           "primaryKey": false,
           "notNull": true
         },
@@ -237,23 +652,30 @@
           "primaryKey": false,
           "notNull": false
         },
-        "source_url": {
-          "name": "source_url",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "notes": {
           "name": "notes",
           "type": "text",
           "primaryKey": false,
           "notNull": false
         },
-        "submitted_at": {
-          "name": "submitted_at",
-          "type": "timestamp with time zone",
+        "payload": {
+          "name": "payload",
+          "type": "jsonb",
           "primaryKey": false,
-          "notNull": true
+          "notNull": true,
+          "default": "'{}'::jsonb"
+        },
+        "source_origin": {
+          "name": "source_origin",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "source_url": {
+          "name": "source_url",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "idempotency_key": {
           "name": "idempotency_key",
@@ -261,17 +683,17 @@
           "primaryKey": false,
           "notNull": true
         },
-        "details": {
-          "name": "details",
-          "type": "jsonb",
+        "request_hash": {
+          "name": "request_hash",
+          "type": "text",
           "primaryKey": false,
           "notNull": true
         },
-        "raw_payload": {
-          "name": "raw_payload",
-          "type": "jsonb",
+        "payload_fingerprint": {
+          "name": "payload_fingerprint",
+          "type": "text",
           "primaryKey": false,
-          "notNull": true
+          "notNull": false
         },
         "client_ip_hash": {
           "name": "client_ip_hash",
@@ -294,8 +716,8 @@
         }
       },
       "indexes": {
-        "leads_reference_id_uidx": {
-          "name": "leads_reference_id_uidx",
+        "submissions_reference_id_uidx": {
+          "name": "submissions_reference_id_uidx",
           "columns": [
             {
               "expression": "reference_id",
@@ -309,11 +731,11 @@
           "method": "btree",
           "with": {}
         },
-        "leads_tenant_idempotency_uidx": {
-          "name": "leads_tenant_idempotency_uidx",
+        "submissions_site_idempotency_uidx": {
+          "name": "submissions_site_idempotency_uidx",
           "columns": [
             {
-              "expression": "tenant_id",
+              "expression": "site_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -330,11 +752,11 @@
           "method": "btree",
           "with": {}
         },
-        "leads_tenant_created_idx": {
-          "name": "leads_tenant_created_idx",
+        "submissions_site_created_idx": {
+          "name": "submissions_site_created_idx",
           "columns": [
             {
-              "expression": "tenant_id",
+              "expression": "site_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -351,11 +773,23 @@
           "method": "btree",
           "with": {}
         },
-        "leads_niche_created_idx": {
-          "name": "leads_niche_created_idx",
+        "submissions_site_fp_created_idx": {
+          "name": "submissions_site_fp_created_idx",
           "columns": [
             {
-              "expression": "niche_slug",
+              "expression": "site_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "form_type",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "payload_fingerprint",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -368,139 +802,86 @@
             }
           ],
           "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "leads_status_idx": {
-          "name": "leads_status_idx",
-          "columns": [
-            {
-              "expression": "status",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
+          "where": "\"submissions\".\"payload_fingerprint\" IS NOT NULL",
           "concurrently": false,
           "method": "btree",
           "with": {}
         }
       },
       "foreignKeys": {
-        "leads_tenant_id_tenants_id_fk": {
-          "name": "leads_tenant_id_tenants_id_fk",
-          "tableFrom": "leads",
-          "tableTo": "tenants",
+        "submissions_site_id_sites_id_fk": {
+          "name": "submissions_site_id_sites_id_fk",
+          "tableFrom": "submissions",
+          "tableTo": "sites",
           "columnsFrom": [
-            "tenant_id"
+            "site_id"
           ],
           "columnsTo": [
             "id"
           ],
           "onDelete": "restrict",
           "onUpdate": "no action"
-        },
-        "leads_niche_slug_niches_slug_fk": {
-          "name": "leads_niche_slug_niches_slug_fk",
-          "tableFrom": "leads",
-          "tableTo": "niches",
-          "columnsFrom": [
-            "niche_slug"
-          ],
-          "columnsTo": [
-            "slug"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "restrict"
         }
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {
-        "leads_tenant_id_uq": {
-          "name": "leads_tenant_id_uq",
+        "submissions_site_id_mode_uq": {
+          "name": "submissions_site_id_mode_uq",
           "nullsNotDistinct": false,
           "columns": [
-            "tenant_id",
-            "id"
+            "site_id",
+            "id",
+            "mode_at_capture"
           ]
         }
       },
       "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.niches": {
-      "name": "niches",
-      "schema": "",
-      "columns": {
-        "slug": {
-          "name": "slug",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "display_name": {
-          "name": "display_name",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "default_payload_profile": {
-          "name": "default_payload_profile",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "is_active": {
-          "name": "is_active",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": true
-        },
-        "config": {
-          "name": "config",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'{}'::jsonb"
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
       "checkConstraints": {
-        "niches_slug_format_chk": {
-          "name": "niches_slug_format_chk",
-          "value": "\"niches\".\"slug\" ~ '^[a-z0-9][a-z0-9-]{1,62}$'"
+        "submissions_form_type_chk": {
+          "name": "submissions_form_type_chk",
+          "value": "\"submissions\".\"form_type\" ~ '^[a-z][a-z0-9_-]{1,49}$'"
         },
-        "niches_config_object_chk": {
-          "name": "niches_config_object_chk",
-          "value": "jsonb_typeof(\"niches\".\"config\") = 'object'"
+        "submissions_ref_bare_chk": {
+          "name": "submissions_ref_bare_chk",
+          "value": "\"submissions\".\"reference_id\" ~ '^[A-Z0-9]{2,6}-[0-9]{4}-[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{4,8}$'"
+        },
+        "submissions_mode_at_capture_chk": {
+          "name": "submissions_mode_at_capture_chk",
+          "value": "\"submissions\".\"mode_at_capture\" IN ('demo', 'live')"
+        },
+        "submissions_customer_name_chk": {
+          "name": "submissions_customer_name_chk",
+          "value": "\"submissions\".\"customer_name\" !~ '^[[:space:]]*$' AND char_length(\"submissions\".\"customer_name\") <= 160"
+        },
+        "submissions_customer_contact_chk": {
+          "name": "submissions_customer_contact_chk",
+          "value": "\"submissions\".\"customer_contact\" !~ '^[[:space:]]*$' AND char_length(\"submissions\".\"customer_contact\") <= 160"
+        },
+        "submissions_customer_email_chk": {
+          "name": "submissions_customer_email_chk",
+          "value": "\"submissions\".\"customer_email\" IS NULL OR (\"submissions\".\"customer_email\" = btrim(\"submissions\".\"customer_email\") AND char_length(\"submissions\".\"customer_email\") <= 254 AND \"submissions\".\"customer_email\" !~ '\\.\\.' AND \"submissions\".\"customer_email\" ~ '^[^[:space:]@,]+@[^[:space:]@,]+\\.[^[:space:]@,]+$')"
+        },
+        "submissions_payload_obj_chk": {
+          "name": "submissions_payload_obj_chk",
+          "value": "jsonb_typeof(\"submissions\".\"payload\") = 'object'"
+        },
+        "submissions_idempotency_key_len_chk": {
+          "name": "submissions_idempotency_key_len_chk",
+          "value": "char_length(\"submissions\".\"idempotency_key\") BETWEEN 8 AND 128"
+        },
+        "submissions_request_hash_chk": {
+          "name": "submissions_request_hash_chk",
+          "value": "\"submissions\".\"request_hash\" ~ '^[0-9a-f]{64}$'"
+        },
+        "submissions_payload_fp_chk": {
+          "name": "submissions_payload_fp_chk",
+          "value": "\"submissions\".\"payload_fingerprint\" IS NULL OR \"submissions\".\"payload_fingerprint\" ~ '^[0-9a-f]{64}$'"
         }
       },
       "isRLSEnabled": false
     },
-    "public.notification_deliveries": {
-      "name": "notification_deliveries",
+    "public.test_recipients": {
+      "name": "test_recipients",
       "schema": "",
       "columns": {
         "id": {
@@ -510,208 +891,15 @@
           "notNull": true,
           "default": "gen_random_uuid()"
         },
-        "lead_id": {
-          "name": "lead_id",
+        "site_id": {
+          "name": "site_id",
           "type": "uuid",
           "primaryKey": false,
           "notNull": true
         },
-        "tenant_id": {
-          "name": "tenant_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "channel_id": {
-          "name": "channel_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "channel": {
-          "name": "channel",
+        "email": {
+          "name": "email",
           "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "target_env": {
-          "name": "target_env",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "destination_label": {
-          "name": "destination_label",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "status": {
-          "name": "status",
-          "type": "delivery_status",
-          "typeSchema": "public",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "http_status": {
-          "name": "http_status",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "provider_message_id": {
-          "name": "provider_message_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "error_message": {
-          "name": "error_message",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "attempt_count": {
-          "name": "attempt_count",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 1
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "completed_at": {
-          "name": "completed_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        }
-      },
-      "indexes": {
-        "notification_deliveries_lead_created_idx": {
-          "name": "notification_deliveries_lead_created_idx",
-          "columns": [
-            {
-              "expression": "lead_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "created_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "notification_deliveries_status_created_idx": {
-          "name": "notification_deliveries_status_created_idx",
-          "columns": [
-            {
-              "expression": "status",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "created_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "notification_deliveries_tenant_id_tenants_id_fk": {
-          "name": "notification_deliveries_tenant_id_tenants_id_fk",
-          "tableFrom": "notification_deliveries",
-          "tableTo": "tenants",
-          "columnsFrom": [
-            "tenant_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "no action"
-        },
-        "notification_deliveries_channel_id_tenant_channels_id_fk": {
-          "name": "notification_deliveries_channel_id_tenant_channels_id_fk",
-          "tableFrom": "notification_deliveries",
-          "tableTo": "tenant_channels",
-          "columnsFrom": [
-            "channel_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "set null",
-          "onUpdate": "no action"
-        },
-        "notification_deliveries_tenant_lead_fk": {
-          "name": "notification_deliveries_tenant_lead_fk",
-          "tableFrom": "notification_deliveries",
-          "tableTo": "leads",
-          "columnsFrom": [
-            "tenant_id",
-            "lead_id"
-          ],
-          "columnsTo": [
-            "tenant_id",
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.tenant_channels": {
-      "name": "tenant_channels",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "tenant_id": {
-          "name": "tenant_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "environment": {
-          "name": "environment",
-          "type": "channel_environment",
-          "typeSchema": "public",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "provider": {
-          "name": "provider",
-          "type": "channel_provider",
-          "typeSchema": "public",
           "primaryKey": false,
           "notNull": true
         },
@@ -719,61 +907,10 @@
           "name": "label",
           "type": "text",
           "primaryKey": false,
-          "notNull": true
+          "notNull": false
         },
-        "destination_hint": {
-          "name": "destination_hint",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "provider_resource_id": {
-          "name": "provider_resource_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "secret_ciphertext": {
-          "name": "secret_ciphertext",
-          "type": "bytea",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "secret_nonce": {
-          "name": "secret_nonce",
-          "type": "bytea",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "secret_auth_tag": {
-          "name": "secret_auth_tag",
-          "type": "bytea",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "secret_key_version": {
-          "name": "secret_key_version",
-          "type": "smallint",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 1
-        },
-        "settings": {
-          "name": "settings",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'{}'::jsonb"
-        },
-        "is_enabled": {
-          "name": "is_enabled",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": true
-        },
-        "verified_at": {
-          "name": "verified_at",
+        "expires_at": {
+          "name": "expires_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
@@ -790,95 +927,54 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
         }
       },
       "indexes": {
-        "tenant_channels_active_env_provider_uidx": {
-          "name": "tenant_channels_active_env_provider_uidx",
+        "test_recipients_site_email_uidx": {
+          "name": "test_recipients_site_email_uidx",
           "columns": [
             {
-              "expression": "tenant_id",
+              "expression": "site_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
             },
             {
-              "expression": "environment",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "provider",
+              "expression": "email",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
             }
           ],
           "isUnique": true,
-          "where": "\"tenant_channels\".\"revoked_at\" IS NULL",
           "concurrently": false,
           "method": "btree",
           "with": {}
         },
-        "tenant_channels_active_resource_uidx": {
-          "name": "tenant_channels_active_resource_uidx",
+        "test_recipients_site_active_idx": {
+          "name": "test_recipients_site_active_idx",
           "columns": [
             {
-              "expression": "provider",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "provider_resource_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"tenant_channels\".\"revoked_at\" IS NULL",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "tenant_channels_tenant_env_idx": {
-          "name": "tenant_channels_tenant_env_idx",
-          "columns": [
-            {
-              "expression": "tenant_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "environment",
+              "expression": "site_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
             }
           ],
           "isUnique": false,
+          "where": "\"test_recipients\".\"revoked_at\" IS NULL",
           "concurrently": false,
           "method": "btree",
           "with": {}
         }
       },
       "foreignKeys": {
-        "tenant_channels_tenant_id_tenants_id_fk": {
-          "name": "tenant_channels_tenant_id_tenants_id_fk",
-          "tableFrom": "tenant_channels",
-          "tableTo": "tenants",
+        "test_recipients_site_id_sites_id_fk": {
+          "name": "test_recipients_site_id_sites_id_fk",
+          "tableFrom": "test_recipients",
+          "tableTo": "sites",
           "columnsFrom": [
-            "tenant_id"
+            "site_id"
           ],
           "columnsTo": [
             "id"
@@ -889,561 +985,31 @@
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {
-        "tenant_channels_tenant_id_uq": {
-          "name": "tenant_channels_tenant_id_uq",
+        "test_recipients_site_id_email_uq": {
+          "name": "test_recipients_site_id_email_uq",
           "nullsNotDistinct": false,
           "columns": [
-            "tenant_id",
-            "id"
+            "site_id",
+            "id",
+            "email"
           ]
         }
       },
       "policies": {},
       "checkConstraints": {
-        "tenant_channels_nonce_len_chk": {
-          "name": "tenant_channels_nonce_len_chk",
-          "value": "octet_length(\"tenant_channels\".\"secret_nonce\") = 12"
+        "test_recipients_email_chk": {
+          "name": "test_recipients_email_chk",
+          "value": "\"test_recipients\".\"email\" = lower(btrim(\"test_recipients\".\"email\")) AND char_length(\"test_recipients\".\"email\") <= 254 AND \"test_recipients\".\"email\" !~ '\\.\\.' AND \"test_recipients\".\"email\" ~ '^[^[:space:]@,]+@[^[:space:]@,]+\\.[^[:space:]@,]+$'"
         },
-        "tenant_channels_tag_len_chk": {
-          "name": "tenant_channels_tag_len_chk",
-          "value": "octet_length(\"tenant_channels\".\"secret_auth_tag\") = 16"
-        },
-        "tenant_channels_settings_obj_chk": {
-          "name": "tenant_channels_settings_obj_chk",
-          "value": "jsonb_typeof(\"tenant_channels\".\"settings\") = 'object'"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "public.tenant_domains": {
-      "name": "tenant_domains",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "tenant_id": {
-          "name": "tenant_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "hostname": {
-          "name": "hostname",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "origin": {
-          "name": "origin",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "kind": {
-          "name": "kind",
-          "type": "domain_kind",
-          "typeSchema": "public",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'platform_demo'"
-        },
-        "status": {
-          "name": "status",
-          "type": "domain_status",
-          "typeSchema": "public",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'pending'"
-        },
-        "is_primary": {
-          "name": "is_primary",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
-        "verification_token_hash": {
-          "name": "verification_token_hash",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "verified_at": {
-          "name": "verified_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "revoked_at": {
-          "name": "revoked_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "tenant_domains_active_origin_uidx": {
-          "name": "tenant_domains_active_origin_uidx",
-          "columns": [
-            {
-              "expression": "origin",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"tenant_domains\".\"status\" <> 'revoked'",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "tenant_domains_primary_uidx": {
-          "name": "tenant_domains_primary_uidx",
-          "columns": [
-            {
-              "expression": "tenant_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"tenant_domains\".\"is_primary\" = true AND \"tenant_domains\".\"status\" <> 'revoked'",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "tenant_domains_tenant_status_idx": {
-          "name": "tenant_domains_tenant_status_idx",
-          "columns": [
-            {
-              "expression": "tenant_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "status",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "tenant_domains_tenant_id_tenants_id_fk": {
-          "name": "tenant_domains_tenant_id_tenants_id_fk",
-          "tableFrom": "tenant_domains",
-          "tableTo": "tenants",
-          "columnsFrom": [
-            "tenant_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {
-        "tenant_domains_tenant_id_uq": {
-          "name": "tenant_domains_tenant_id_uq",
-          "nullsNotDistinct": false,
-          "columns": [
-            "tenant_id",
-            "id"
-          ]
-        }
-      },
-      "policies": {},
-      "checkConstraints": {
-        "tenant_domains_hostname_chk": {
-          "name": "tenant_domains_hostname_chk",
-          "value": "\"tenant_domains\".\"hostname\" ~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$'"
-        },
-        "tenant_domains_origin_chk": {
-          "name": "tenant_domains_origin_chk",
-          "value": "\"tenant_domains\".\"origin\" = 'https://' || \"tenant_domains\".\"hostname\""
-        },
-        "tenant_domains_verified_ts_chk": {
-          "name": "tenant_domains_verified_ts_chk",
-          "value": "\"tenant_domains\".\"status\" <> 'verified' OR \"tenant_domains\".\"verified_at\" IS NOT NULL"
-        },
-        "tenant_domains_platform_host_chk": {
-          "name": "tenant_domains_platform_host_chk",
-          "value": "\"tenant_domains\".\"kind\" <> 'platform_demo' OR \"tenant_domains\".\"hostname\" ~ '(^|\\.)hwaqar\\.(me|dev)$'"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "public.tenants": {
-      "name": "tenants",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "slug": {
-          "name": "slug",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "niche_slug": {
-          "name": "niche_slug",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "display_name": {
-          "name": "display_name",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "lifecycle_stage": {
-          "name": "lifecycle_stage",
-          "type": "tenant_lifecycle",
-          "typeSchema": "public",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'demo'"
-        },
-        "routing_mode": {
-          "name": "routing_mode",
-          "type": "routing_mode",
-          "typeSchema": "public",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'sandbox'"
-        },
-        "payload_profile": {
-          "name": "payload_profile",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "reference_prefix": {
-          "name": "reference_prefix",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "clerk_org_id": {
-          "name": "clerk_org_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "timezone": {
-          "name": "timezone",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'America/Chicago'"
-        },
-        "enabled_modules": {
-          "name": "enabled_modules",
-          "type": "text[]",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "ARRAY['leads']::text[]"
-        },
-        "business_profile": {
-          "name": "business_profile",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'{}'::jsonb"
-        },
-        "metadata": {
-          "name": "metadata",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'{}'::jsonb"
-        },
-        "live_enabled_at": {
-          "name": "live_enabled_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "live_enabled_by": {
-          "name": "live_enabled_by",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "version": {
-          "name": "version",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 1
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "tenants_slug_uidx": {
-          "name": "tenants_slug_uidx",
-          "columns": [
-            {
-              "expression": "slug",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "tenants_clerk_org_uidx": {
-          "name": "tenants_clerk_org_uidx",
-          "columns": [
-            {
-              "expression": "clerk_org_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"tenants\".\"clerk_org_id\" IS NOT NULL",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "tenants_niche_lifecycle_idx": {
-          "name": "tenants_niche_lifecycle_idx",
-          "columns": [
-            {
-              "expression": "niche_slug",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "lifecycle_stage",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "tenants_routing_mode_idx": {
-          "name": "tenants_routing_mode_idx",
-          "columns": [
-            {
-              "expression": "routing_mode",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "tenants_niche_slug_niches_slug_fk": {
-          "name": "tenants_niche_slug_niches_slug_fk",
-          "tableFrom": "tenants",
-          "tableTo": "niches",
-          "columnsFrom": [
-            "niche_slug"
-          ],
-          "columnsTo": [
-            "slug"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "restrict"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "tenants_slug_format_chk": {
-          "name": "tenants_slug_format_chk",
-          "value": "\"tenants\".\"slug\" ~ '^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$'"
-        },
-        "tenants_ref_prefix_format_chk": {
-          "name": "tenants_ref_prefix_format_chk",
-          "value": "\"tenants\".\"reference_prefix\" ~ '^[A-Z0-9]{2,6}$'"
-        },
-        "tenants_clerk_org_format_chk": {
-          "name": "tenants_clerk_org_format_chk",
-          "value": "\"tenants\".\"clerk_org_id\" IS NULL OR \"tenants\".\"clerk_org_id\" ~ '^org_[A-Za-z0-9]+$'"
-        },
-        "tenants_business_profile_obj_chk": {
-          "name": "tenants_business_profile_obj_chk",
-          "value": "jsonb_typeof(\"tenants\".\"business_profile\") = 'object'"
-        },
-        "tenants_metadata_obj_chk": {
-          "name": "tenants_metadata_obj_chk",
-          "value": "jsonb_typeof(\"tenants\".\"metadata\") = 'object'"
-        },
-        "tenants_live_only_when_active_chk": {
-          "name": "tenants_live_only_when_active_chk",
-          "value": "\"tenants\".\"routing_mode\" <> 'live' OR \"tenants\".\"lifecycle_stage\" = 'active'"
-        },
-        "tenants_archived_must_disable_chk": {
-          "name": "tenants_archived_must_disable_chk",
-          "value": "\"tenants\".\"lifecycle_stage\" <> 'archived' OR \"tenants\".\"routing_mode\" = 'disabled'"
-        },
-        "tenants_live_is_attributed_chk": {
-          "name": "tenants_live_is_attributed_chk",
-          "value": "\"tenants\".\"routing_mode\" <> 'live' OR (\"tenants\".\"live_enabled_at\" IS NOT NULL AND \"tenants\".\"live_enabled_by\" IS NOT NULL)"
-        },
-        "tenants_org_only_post_sale_chk": {
-          "name": "tenants_org_only_post_sale_chk",
-          "value": "\"tenants\".\"clerk_org_id\" IS NULL OR \"tenants\".\"lifecycle_stage\" IN ('onboarding', 'active', 'paused', 'archived')"
+        "test_recipients_label_len_chk": {
+          "name": "test_recipients_label_len_chk",
+          "value": "\"test_recipients\".\"label\" IS NULL OR char_length(\"test_recipients\".\"label\") <= 120"
         }
       },
       "isRLSEnabled": false
     }
   },
-  "enums": {
-    "public.audit_actor_type": {
-      "name": "audit_actor_type",
-      "schema": "public",
-      "values": [
-        "platform_admin",
-        "tenant_user",
-        "api_key",
-        "system"
-      ]
-    },
-    "public.channel_environment": {
-      "name": "channel_environment",
-      "schema": "public",
-      "values": [
-        "sandbox",
-        "live"
-      ]
-    },
-    "public.channel_provider": {
-      "name": "channel_provider",
-      "schema": "public",
-      "values": [
-        "discord",
-        "resend",
-        "twilio",
-        "slack"
-      ]
-    },
-    "public.delivery_status": {
-      "name": "delivery_status",
-      "schema": "public",
-      "values": [
-        "pending",
-        "sent",
-        "failed",
-        "suppressed_sandbox",
-        "suppressed_env_killswitch"
-      ]
-    },
-    "public.domain_kind": {
-      "name": "domain_kind",
-      "schema": "public",
-      "values": [
-        "platform_demo",
-        "custom"
-      ]
-    },
-    "public.domain_status": {
-      "name": "domain_status",
-      "schema": "public",
-      "values": [
-        "pending",
-        "verified",
-        "revoked"
-      ]
-    },
-    "public.lead_status": {
-      "name": "lead_status",
-      "schema": "public",
-      "values": [
-        "new",
-        "contacted",
-        "archived",
-        "spam"
-      ]
-    },
-    "public.routing_mode": {
-      "name": "routing_mode",
-      "schema": "public",
-      "values": [
-        "sandbox",
-        "live",
-        "disabled"
-      ]
-    },
-    "public.tenant_lifecycle": {
-      "name": "tenant_lifecycle",
-      "schema": "public",
-      "values": [
-        "demo",
-        "prospect",
-        "onboarding",
-        "active",
-        "paused",
-        "archived"
-      ]
-    }
-  },
+  "enums": {},
   "schemas": {},
   "sequences": {},
   "roles": {},
