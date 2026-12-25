@@ -8,7 +8,7 @@ loadDotenv({ path: '.env' });
 const connectionUrl =
   process.env.DATABASE_URL_UNPOOLED ??
   process.env.DATABASE_URL ??
-  'postgresql://postgres:postgres@localhost:5433/lead_api';
+  'postgresql://postgres:postgres@localhost:5433/backend_dev';
 
 export default defineConfig({
   schema: './src/db/schema.ts',

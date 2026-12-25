@@ -2,7 +2,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { config as loadDotenv } from 'dotenv';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
-import { createDatabase, type DatabaseSslMode } from './client.js';
+import { createDatabase, parseDatabaseSslMode, type DatabaseSslMode } from './client.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -33,12 +33,13 @@ async function main(): Promise<void> {
   loadDotenv({ path: '.env' });
 
   // Prefer direct/unpooled connection for DDL migrations on Neon Postgres
-  const connectionString = process.env.DATABASE_URL_UNPOOLED ?? process.env.DATABASE_URL;
+  const connectionString =
+    process.env.DATABASE_URL_UNPOOLED?.trim() || process.env.DATABASE_URL?.trim();
   if (!connectionString) {
     throw new Error('DATABASE_URL_UNPOOLED or DATABASE_URL must be set to run migrations');
   }
 
-  const sslMode = (process.env.DATABASE_SSL as DatabaseSslMode | undefined) ?? 'auto';
+  const sslMode = parseDatabaseSslMode(process.env.DATABASE_SSL);
   await runMigrations({ connectionString, sslMode });
   console.log('[db:migrate] Migrations applied successfully');
 }
