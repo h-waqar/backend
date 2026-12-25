@@ -8,7 +8,7 @@ const TEST_ADMIN_KEY = 'K8mP2xQ9vL4nR7tW3yZ6bC1dF5gH8jM0pN4qS7uV';
 const TEST_HEALTH_TOKEN = 'R3vN8pL2kM6xQ1wZ9cB4fG7hJ0sT5yD2eU8aK6mP';
 const TEST_IP_SALT = 'X9qM4vL7pK2wN5zR8bT1cF6g';
 
-function createTestEnv(): AppEnv {
+function createTestEnv(overrides: NodeJS.ProcessEnv = {}): AppEnv {
   return parseEnv({
     NODE_ENV: 'test',
     DATABASE_URL: 'postgresql://postgres:postgres@localhost:5433/backend_dev',
@@ -16,6 +16,7 @@ function createTestEnv(): AppEnv {
     ADMIN_API_KEY: TEST_ADMIN_KEY,
     HEALTH_READY_TOKEN: TEST_HEALTH_TOKEN,
     IP_HASH_SALT: TEST_IP_SALT,
+    ...overrides,
   });
 }
 
@@ -42,9 +43,9 @@ function createMockDb(impl: () => Promise<unknown> = async () => ({ rows: [build
 
 const openApps: Array<{ close: () => Promise<void> }> = [];
 
-async function makeApp(mockImpl?: () => Promise<unknown>) {
+async function makeApp(mockImpl?: () => Promise<unknown>, envOverrides: NodeJS.ProcessEnv = {}) {
   const { db, executeSpy } = createMockDb(mockImpl);
-  const { app } = await buildApp({ env: createTestEnv(), db });
+  const { app } = await buildApp({ env: createTestEnv(envOverrides), db });
   openApps.push(app);
   return { app, executeSpy };
 }
@@ -379,6 +380,28 @@ describe('health routes and global HTTP contract', () => {
         message: 'Something went wrong while processing your request. Please try again.',
       });
       expect(boomRes.body).not.toContain('sensitive internal stack details');
+    });
+
+    it('resolves request.ip accurately across TRUST_PROXY_HOPS = 0, 1, and 2', async () => {
+      const xff = '198.51.100.7, 203.0.113.42, 172.16.0.10';
+
+      for (const [hops, expectedIp] of [
+        ['0', '127.0.0.1'],
+        ['1', '172.16.0.10'],
+        ['2', '203.0.113.42'],
+      ] as const) {
+        const { app } = await makeApp(undefined, { TRUST_PROXY_HOPS: hops });
+        app.get('/__test/ip', async (request) => ({ ip: request.ip }));
+
+        const res = await app.inject({
+          method: 'GET',
+          url: '/__test/ip',
+          remoteAddress: '127.0.0.1',
+          headers: { 'x-forwarded-for': xff },
+        });
+        expect(res.statusCode).toBe(200);
+        expect(res.json()).toEqual({ ip: expectedIp });
+      }
     });
   });
 });

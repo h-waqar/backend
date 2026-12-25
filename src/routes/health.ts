@@ -53,8 +53,6 @@ export function registerHealthRoutes(app: FastifyInstance, deps: HealthRouteDeps
       preHandler: requireHealthReadyAuth,
     },
     async (request, reply) => {
-      reply.header('Cache-Control', 'no-store');
-
       let row: ReadinessRow | undefined;
       try {
         const result = (await db.execute(READINESS_QUERY)) as unknown as {

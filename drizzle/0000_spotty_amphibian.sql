@@ -33,7 +33,7 @@ CREATE TABLE "site_origins" (
 	"site_id" uuid NOT NULL,
 	"origin" text NOT NULL,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
-	CONSTRAINT "site_origins_https_origin_chk" CHECK ("site_origins"."origin" = lower(btrim("site_origins"."origin")) AND char_length("site_origins"."origin") <= 261 AND "site_origins"."origin" ~ '^https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$')
+	CONSTRAINT "site_origins_https_origin_chk" CHECK ("site_origins"."origin" = lower(btrim("site_origins"."origin")) AND char_length("site_origins"."origin") <= 261 AND "site_origins"."origin" !~ '^https://[0-9]+(\.[0-9]+){3}$' AND "site_origins"."origin" ~ '^https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$')
 );
 --> statement-breakpoint
 CREATE TABLE "sites" (
@@ -52,7 +52,7 @@ CREATE TABLE "sites" (
 	CONSTRAINT "sites_slug_format_chk" CHECK ("sites"."slug" ~ '^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$'),
 	CONSTRAINT "sites_name_nonempty_chk" CHECK ("sites"."name" !~ '^[[:space:]]*$' AND char_length("sites"."name") <= 160),
 	CONSTRAINT "sites_mode_chk" CHECK ("sites"."mode" IN ('demo', 'live', 'disabled')),
-	CONSTRAINT "sites_timezone_format_chk" CHECK ("sites"."timezone" = 'UTC' OR "sites"."timezone" ~ '^[A-Za-z_]+(/[A-Za-z0-9_+.-]+){1,2}$'),
+	CONSTRAINT "sites_timezone_format_chk" CHECK ("sites"."timezone" = 'UTC' OR "sites"."timezone" ~ '^[A-Z][A-Za-z_]+(/[A-Za-z0-9_+.-]+){1,2}$'),
 	CONSTRAINT "sites_ref_prefix_format_chk" CHECK ("sites"."reference_prefix" ~ '^[A-Z0-9]{2,6}$'),
 	CONSTRAINT "sites_notification_email_chk" CHECK ("sites"."notification_email" IS NULL OR ("sites"."notification_email" = lower(btrim("sites"."notification_email")) AND char_length("sites"."notification_email") <= 254 AND "sites"."notification_email" !~ '\.\.' AND "sites"."notification_email" ~ '^[^[:space:]@,]+@[^[:space:]@,]+\.[^[:space:]@,]+$')),
 	CONSTRAINT "sites_enabled_modules_chk" CHECK ("sites"."enabled_modules" <@ ARRAY['forms', 'calculators', 'bookings']::text[] AND cardinality("sites"."enabled_modules") >= 1),
@@ -86,7 +86,7 @@ CREATE TABLE "submissions" (
 	CONSTRAINT "submissions_mode_at_capture_chk" CHECK ("submissions"."mode_at_capture" IN ('demo', 'live')),
 	CONSTRAINT "submissions_customer_name_chk" CHECK ("submissions"."customer_name" !~ '^[[:space:]]*$' AND char_length("submissions"."customer_name") <= 160),
 	CONSTRAINT "submissions_customer_contact_chk" CHECK ("submissions"."customer_contact" !~ '^[[:space:]]*$' AND char_length("submissions"."customer_contact") <= 160),
-	CONSTRAINT "submissions_customer_email_chk" CHECK ("submissions"."customer_email" IS NULL OR ("submissions"."customer_email" !~ '^[[:space:]]*$' AND "submissions"."customer_email" !~ '[\r\n]' AND char_length("submissions"."customer_email") <= 254)),
+	CONSTRAINT "submissions_customer_email_chk" CHECK ("submissions"."customer_email" IS NULL OR ("submissions"."customer_email" = btrim("submissions"."customer_email") AND char_length("submissions"."customer_email") <= 254 AND "submissions"."customer_email" !~ '\.\.' AND "submissions"."customer_email" ~ '^[^[:space:]@,]+@[^[:space:]@,]+\.[^[:space:]@,]+$')),
 	CONSTRAINT "submissions_payload_obj_chk" CHECK (jsonb_typeof("submissions"."payload") = 'object'),
 	CONSTRAINT "submissions_idempotency_key_len_chk" CHECK (char_length("submissions"."idempotency_key") BETWEEN 8 AND 128),
 	CONSTRAINT "submissions_request_hash_chk" CHECK ("submissions"."request_hash" ~ '^[0-9a-f]{64}$'),

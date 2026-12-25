@@ -56,9 +56,16 @@ describe('initial Drizzle SQL migration invariants', () => {
     );
   });
 
-  it('enforces global 1:1 uniqueness on site_origins.origin', () => {
+  it('enforces global 1:1 uniqueness on site_origins.origin and rejects IPv4 literals', () => {
     expect(migrationSql).toContain(
       'CREATE UNIQUE INDEX "site_origins_origin_uidx" ON "site_origins" USING btree ("origin");',
+    );
+    expect(migrationSql).toContain(String.raw`!~ '^https://[0-9]+(\.[0-9]+){3}$'`);
+  });
+
+  it('enforces single-address customer_email shape (no whitespace/commas/CRLF)', () => {
+    expect(migrationSql).toContain(
+      String.raw`CONSTRAINT "submissions_customer_email_chk" CHECK ("submissions"."customer_email" IS NULL OR ("submissions"."customer_email" = btrim("submissions"."customer_email") AND char_length("submissions"."customer_email") <= 254 AND "submissions"."customer_email" !~ '\.\.' AND "submissions"."customer_email" ~ '^[^[:space:]@,]+@[^[:space:]@,]+\.[^[:space:]@,]+$'))`,
     );
   });
 });

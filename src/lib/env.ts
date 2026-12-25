@@ -36,8 +36,39 @@ const PLACEHOLDER_SECRET_PATTERN =
   /(change[-_]?me|do[-_]?not[-_]?use|placeholder|example[-_]?secret|replace[-_]?me)/i;
 const PLACEHOLDER_PREFIX_PATTERN = /^(dev|test|ci|local|dummy|sample|default)[-_]/i;
 const MIN_SECRET_DISTINCT_CHARS = 10;
-const IANA_TIMEZONE_SHAPE = /^[A-Za-z_]+(\/[A-Za-z0-9_+.-]+){1,2}$/;
+const IANA_TIMEZONE_SHAPE = /^[A-Z][A-Za-z_]+(\/[A-Za-z0-9_+.-]+){1,2}$/;
 const IPV4_LITERAL_PATTERN = /^\d+(\.\d+){3}$/;
+const CANONICAL_IANA_MODERN_ALIASES: ReadonlySet<string> = new Set([
+  'Etc/UTC',
+  'America/Argentina/Buenos_Aires',
+  'America/Argentina/Catamarca',
+  'America/Argentina/Cordoba',
+  'America/Argentina/Jujuy',
+  'America/Argentina/Mendoza',
+  'America/Indiana/Indianapolis',
+  'America/Kentucky/Louisville',
+  'America/Nuuk',
+  'Asia/Ho_Chi_Minh',
+  'Asia/Kathmandu',
+  'Asia/Kolkata',
+  'Asia/Yangon',
+  'Atlantic/Faroe',
+  'Europe/Kyiv',
+  'Pacific/Kanton',
+]);
+const CANONICAL_IANA_AREAS: ReadonlySet<string> = new Set([
+  'Africa',
+  'America',
+  'Antarctica',
+  'Arctic',
+  'Asia',
+  'Atlantic',
+  'Australia',
+  'Etc',
+  'Europe',
+  'Indian',
+  'Pacific',
+]);
 
 const optionalBlankToUndefined = (value: unknown): unknown =>
   typeof value === 'string' && value.trim().length === 0 ? undefined : value;
@@ -67,8 +98,11 @@ const rawEnvSchema = z.object({
     optionalBlankToUndefined,
     z.enum(['development', 'test', 'staging', 'production']).optional(),
   ),
-  HOST: z.string().trim().min(1).default('0.0.0.0'),
-  PORT: z.coerce.number().int().min(1).max(65535).default(3001),
+  HOST: z.preprocess(optionalBlankToUndefined, z.string().trim().min(1).default('0.0.0.0')),
+  PORT: z.preprocess(
+    optionalBlankToUndefined,
+    z.coerce.number().int().min(1).max(65535).default(3001),
+  ),
   LOG_LEVEL: z.preprocess(
     optionalBlankToUndefined,
     z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).optional(),
@@ -87,12 +121,24 @@ const rawEnvSchema = z.object({
   IP_HASH_SALT: z.string().optional(),
   // Hard environment kill switch: ONLY Heroku Production (NODE_ENV=production & APP_ENV=production) may set true.
   ALLOW_LIVE_DELIVERY: booleanFlagSchema,
-  TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(10).default(1),
+  TRUST_PROXY_HOPS: z.preprocess(
+    optionalBlankToUndefined,
+    z.coerce.number().int().min(0).max(10).default(1),
+  ),
   EXTRA_ALLOWED_ORIGINS: z.string().optional().default(''),
   ADMIN_ALLOWED_ORIGINS: z.string().optional().default(''),
-  RATE_LIMIT_PUBLIC_MAX: z.coerce.number().int().min(1).max(1000).default(10),
-  RATE_LIMIT_ADMIN_MAX: z.coerce.number().int().min(1).max(1000).default(60),
-  RATE_LIMIT_WINDOW_MS: z.coerce.number().int().min(1000).max(3_600_000).default(60_000),
+  RATE_LIMIT_PUBLIC_MAX: z.preprocess(
+    optionalBlankToUndefined,
+    z.coerce.number().int().min(1).max(1000).default(10),
+  ),
+  RATE_LIMIT_ADMIN_MAX: z.preprocess(
+    optionalBlankToUndefined,
+    z.coerce.number().int().min(1).max(1000).default(60),
+  ),
+  RATE_LIMIT_WINDOW_MS: z.preprocess(
+    optionalBlankToUndefined,
+    z.coerce.number().int().min(1000).max(3_600_000).default(60_000),
+  ),
 });
 
 export interface AppEnv {
@@ -144,11 +190,24 @@ export function isValidIanaTimeZone(value: string): boolean {
   if (getSupportedTimeZones().has(value)) {
     return true;
   }
+  if (CANONICAL_IANA_MODERN_ALIASES.has(value)) {
+    try {
+      // Handles modern IANA canonical names (e.g. Asia/Kolkata, Europe/Kyiv) that V8's
+      // CLDR-backed Intl.supportedValuesOf lists under legacy aliases.
+      new Intl.DateTimeFormat('en-US', { timeZone: value });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  const area = value.split('/')[0] ?? '';
+  if (!CANONICAL_IANA_AREAS.has(area)) {
+    return false;
+  }
   try {
-    // Handles modern IANA canonical names (e.g. Asia/Kolkata, Europe/Kyiv) that V8's
-    // CLDR-backed Intl.supportedValuesOf lists under legacy aliases.
-    new Intl.DateTimeFormat('en-US', { timeZone: value });
-    return true;
+    const resolved = new Intl.DateTimeFormat('en-US', { timeZone: value }).resolvedOptions()
+      .timeZone;
+    return resolved === value;
   } catch {
     return false;
   }
@@ -270,12 +329,39 @@ export function parseEnv(source: NodeJS.ProcessEnv): AppEnv {
     !raw.ALLOW_LIVE_DELIVERY &&
     !(source.DYNO && source.DYNO.trim().length > 0);
 
+  const hasRemoteDb =
+    !isLocalConnectionString(raw.DATABASE_URL) ||
+    (raw.DATABASE_URL_UNPOOLED !== null && !isLocalConnectionString(raw.DATABASE_URL_UNPOOLED));
+
+  if (
+    (raw.DATABASE_SSL === 'disable' || raw.DATABASE_SSL === 'no-verify') &&
+    (!isLocalDevOrTest || hasRemoteDb)
+  ) {
+    throw new Error(
+      `Insecure DATABASE_SSL="${raw.DATABASE_SSL}" is only permitted for local PostgreSQL hosts in local development/test.`,
+    );
+  }
+
+  // Fail fast on insecure URL sslmode/ssl/host query parameters and forbid unverified TLS outside local dev/test
+  const resolvedPrimarySsl = resolvePgSsl(raw.DATABASE_URL, raw.DATABASE_SSL);
+  const resolvedUnpooledSsl =
+    raw.DATABASE_URL_UNPOOLED !== null
+      ? resolvePgSsl(raw.DATABASE_URL_UNPOOLED, raw.DATABASE_SSL)
+      : null;
+
+  if (!isLocalDevOrTest && (resolvedPrimarySsl === false || resolvedUnpooledSsl === false)) {
+    throw new Error(
+      'Unencrypted PostgreSQL connections are forbidden outside local development/test.',
+    );
+  }
+
   let usedDevSecretFallback = false;
   let adminApiKey = raw.ADMIN_API_KEY?.trim() ?? '';
   let healthReadyToken = raw.HEALTH_READY_TOKEN?.trim() ?? '';
   let ipHashSalt = raw.IP_HASH_SALT?.trim() ?? '';
 
-  if (!isLocalDevOrTest) {
+  // Refuse dev/placeholder/weak/reused secrets outside local dev/test OR whenever targeting any remote database
+  if (!isLocalDevOrTest || hasRemoteDb) {
     assertStrongSecret('ADMIN_API_KEY', adminApiKey, 32);
     assertStrongSecret('HEALTH_READY_TOKEN', healthReadyToken, 32);
     assertStrongSecret('IP_HASH_SALT', ipHashSalt, 16);
@@ -289,12 +375,6 @@ export function parseEnv(source: NodeJS.ProcessEnv): AppEnv {
     if (ipHashSalt === adminApiKey || ipHashSalt === healthReadyToken) {
       throw new Error(
         'IP_HASH_SALT must be distinct from ADMIN_API_KEY and HEALTH_READY_TOKEN outside local development/test.',
-      );
-    }
-
-    if (raw.EXTRA_ALLOWED_ORIGINS.trim().length > 0) {
-      throw new Error(
-        'EXTRA_ALLOWED_ORIGINS is only permitted in local development/test environments.',
       );
     }
   } else {
@@ -312,27 +392,9 @@ export function parseEnv(source: NodeJS.ProcessEnv): AppEnv {
     }
   }
 
-  if (
-    (raw.DATABASE_SSL === 'disable' || raw.DATABASE_SSL === 'no-verify') &&
-    (!isLocalDevOrTest ||
-      !isLocalConnectionString(raw.DATABASE_URL) ||
-      (raw.DATABASE_URL_UNPOOLED !== null && !isLocalConnectionString(raw.DATABASE_URL_UNPOOLED)))
-  ) {
+  if (!isLocalDevOrTest && raw.EXTRA_ALLOWED_ORIGINS.trim().length > 0) {
     throw new Error(
-      `Insecure DATABASE_SSL="${raw.DATABASE_SSL}" is only permitted for local PostgreSQL hosts in local development/test.`,
-    );
-  }
-
-  // Fail fast on insecure URL sslmode/ssl/host query parameters and forbid unverified TLS outside local dev/test
-  const resolvedPrimarySsl = resolvePgSsl(raw.DATABASE_URL, raw.DATABASE_SSL);
-  const resolvedUnpooledSsl =
-    raw.DATABASE_URL_UNPOOLED !== null
-      ? resolvePgSsl(raw.DATABASE_URL_UNPOOLED, raw.DATABASE_SSL)
-      : null;
-
-  if (!isLocalDevOrTest && (resolvedPrimarySsl === false || resolvedUnpooledSsl === false)) {
-    throw new Error(
-      'Unencrypted PostgreSQL connections are forbidden outside local development/test.',
+      'EXTRA_ALLOWED_ORIGINS is only permitted in local development/test environments.',
     );
   }
 

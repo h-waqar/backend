@@ -58,7 +58,7 @@ npm run dev
   ```bash
   docker compose down -v && docker compose up -d
   ```
-- **Safety Warning — Never Target Remote Neon Locally:** Both `src/lib/env.ts` and `src/db/migrate.ts` load `.env.local` before `.env`. If you have a `.env.local` pointing to a remote Neon branch, **never** run `npm run db:migrate` or `npm test` against it. Always run local migrations and tests strictly against local Docker Compose Postgres 18 (`postgresql://postgres:postgres@localhost:5433/backend_dev` with `DATABASE_SSL=auto` or `disable`).
+- **Safety Warning — Never Target Remote Neon Locally:** Both `src/lib/env.ts` and `src/db/migrate.ts` load `.env.local` before `.env`. `src/db/migrate.ts` refuses to migrate non-local databases unless running under Heroku release (`DYNO`), `CI=true`, or an explicit `ALLOW_REMOTE_MIGRATIONS=true` opt-in, and refuses to run DDL over pooled (`-pooler`) Neon hostnames. Always run local migrations and tests strictly against local Docker Compose Postgres 18 (`postgresql://postgres:postgres@localhost:5433/backend_dev` with `DATABASE_SSL=auto` or `disable`).
 
 ### Verification Commands
 ```bash
@@ -88,3 +88,4 @@ npm test            # full suite against local Postgres 18
   - `ALLOW_LIVE_DELIVERY` — keep `false` on `development`, `test`, and `staging` (strictly forbidden unless both `NODE_ENV=production` and `APP_ENV=production`).
   - Published/placeholder dev secrets, low-entropy secrets, reused secrets across `ADMIN_API_KEY`/`HEALTH_READY_TOKEN`/`IP_HASH_SALT`, and `EXTRA_ALLOWED_ORIGINS` are rejected at startup outside local `development` and `test`.
 - **PII-Safe Branching:** Create Neon non-production branches with `--schema-only` so production submissions are never cloned into staging or dev.
+- **Upgrading from Legacy `archive/lead-capture-v1`:** Step 1 replaces the legacy initial migration (`0000_mixed_tusk`, 7 tables / 9 PG enums) with `0000_spotty_amphibian` (5 tables / 0 enums). Deploy Step 1 against a fresh or reset Neon branch (recommended while there are zero paying clients), or explicitly drop the legacy v1 tables/enums after confirming no needed data remains; running `npm run release` against a database that already ran `0000_mixed_tusk` creates the new 5 tables alongside the orphaned legacy tables.

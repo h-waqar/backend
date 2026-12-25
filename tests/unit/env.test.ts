@@ -74,6 +74,33 @@ describe('parseEnv', () => {
       expect(env.rateLimitWindowMs).toBe(60_000);
     });
 
+    it('treats blank numeric and host env vars as unset so TRUST_PROXY_HOPS never silently becomes 0', () => {
+      const env = parseEnv({
+        NODE_ENV: 'development',
+        DATABASE_URL: LOCAL_DB_URL,
+        HOST: '   ',
+        PORT: '',
+        TRUST_PROXY_HOPS: '',
+        RATE_LIMIT_PUBLIC_MAX: ' ',
+        RATE_LIMIT_ADMIN_MAX: '',
+        RATE_LIMIT_WINDOW_MS: '',
+      });
+
+      expect(env.host).toBe('0.0.0.0');
+      expect(env.port).toBe(3001);
+      expect(env.trustProxyHops).toBe(1);
+      expect(env.rateLimitPublicMax).toBe(10);
+      expect(env.rateLimitAdminMax).toBe(60);
+      expect(env.rateLimitWindowMs).toBe(60_000);
+
+      const explicitZero = parseEnv({
+        NODE_ENV: 'development',
+        DATABASE_URL: LOCAL_DB_URL,
+        TRUST_PROXY_HOPS: '0',
+      });
+      expect(explicitZero.trustProxyHops).toBe(0);
+    });
+
     it('defaults logLevel to silent in test and allows EXTRA_ALLOWED_ORIGINS locally', () => {
       const env = parseEnv({
         NODE_ENV: 'test',
@@ -172,6 +199,34 @@ describe('parseEnv', () => {
           DATABASE_URL: REMOTE_NEON_URL,
         }),
       ).toThrow(/ADMIN_API_KEY/);
+    });
+
+    it('refuses dev fallback and placeholder secrets whenever DATABASE_URL is remote even without DYNO', () => {
+      expect(() =>
+        parseEnv({
+          NODE_ENV: 'development',
+          DATABASE_URL: REMOTE_NEON_URL,
+        }),
+      ).toThrow(/ADMIN_API_KEY/);
+
+      expect(() =>
+        parseEnv({
+          DATABASE_URL: REMOTE_NEON_URL,
+          ADMIN_API_KEY: 'dev-admin-key-change-me-in-production-32chars',
+          HEALTH_READY_TOKEN: STRONG_HEALTH_TOKEN,
+          IP_HASH_SALT: STRONG_IP_SALT,
+        }),
+      ).toThrow(/ADMIN_API_KEY/);
+
+      // Valid strong distinct secrets still work against a remote DB in local dev
+      const valid = parseEnv({
+        NODE_ENV: 'development',
+        DATABASE_URL: REMOTE_NEON_URL,
+        ADMIN_API_KEY: STRONG_ADMIN_KEY,
+        HEALTH_READY_TOKEN: STRONG_HEALTH_TOKEN,
+        IP_HASH_SALT: STRONG_IP_SALT,
+      });
+      expect(valid.usedDevSecretFallback).toBe(false);
     });
 
     it('rejects missing or short secrets outside local dev/test', () => {
@@ -484,14 +539,20 @@ describe('parseEnv', () => {
       for (const validZone of [
         'UTC',
         'Etc/UTC',
+        'Etc/GMT+5',
         'Asia/Karachi',
         'Asia/Kolkata',
         'Asia/Ho_Chi_Minh',
+        'Asia/Kathmandu',
+        'Asia/Yangon',
+        'Atlantic/Faroe',
+        'America/Nuuk',
         'Europe/London',
         'Europe/Kyiv',
         'America/New_York',
         'America/Indiana/Indianapolis',
         'America/Argentina/Buenos_Aires',
+        'Pacific/Kanton',
       ]) {
         expect(isValidIanaTimeZone(validZone), `Expected ${validZone} to be valid`).toBe(true);
       }
@@ -501,6 +562,12 @@ describe('parseEnv', () => {
         'CST',
         'GMT',
         'EST5EDT',
+        'US/Eastern',
+        'Canada/Eastern',
+        'asia/karachi',
+        'ASIA/KARACHI',
+        'asia/kolkata',
+        'America/Knox_IN',
         '',
         ' UTC ',
         'UTC/Extra',

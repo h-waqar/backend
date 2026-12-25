@@ -6,10 +6,10 @@ Captured from the archived legacy test suite (`archive/lead-capture-v1`: `tests/
 - [ ] **Mandatory `Origin` on public form writes:** Missing or empty `Origin` returns `403 { ok: false, message }` (closes legacy `cors.ts:53,80` bypass).
 - [ ] **Cross-site Origin spoofing blocked:** Verified `Origin` belonging to Site A submitting for Site B's `siteSlug` returns `403` (never accepts or inserts).
 - [ ] **Unregistered Origin blocked:** Preflight (`OPTIONS`) and `POST` from an unknown origin do NOT receive `Access-Control-Allow-Origin` and are rejected.
-- [ ] **Route-split CORS:** Registered `site_origins` are allowed on `/v1/forms/*` (`credentials: false`), **never** on `/v1/admin/*`; `/v1/admin/*` allows only explicit `ADMIN_ALLOWED_ORIGINS` (`credentials: true`).
+- [ ] **Route-split CORS:** Registered `site_origins` are allowed on `/v1/forms/*` (`credentials: false`), **never** on `/v1/admin/*`; `/v1/admin/*` allows only explicit `ADMIN_ALLOWED_ORIGINS` (`credentials: false`, Bearer header auth only — no cookies).
 - [ ] **Health route isolation preserved:** `GET`/`OPTIONS /health` and `/health/ready` never invoke CORS or touch Postgres on `Origin` headers.
 - [ ] **CORS preserved on errors:** `400`, `403`, `413`, and `429` responses on valid `site_origins` preserve `Access-Control-Allow-Origin` so browser UIs can read `json.message`.
-- [ ] **Pre-`Origin` enumeration blocked:** Verify `Origin` authorization before leaking distinct `404`/`400`/`403` site existence/mode errors.
+- [ ] **Pre-`Origin` enumeration blocked:** Authorize the mandatory `Origin` against `site_origins` **before** matching `:siteSlug` or revealing site existence/mode; unknown slugs and Origin/slug mismatches return an indistinguishable `403 { ok: false, message }`.
 - [ ] **`EXTRA_ALLOWED_ORIGINS` restricted:** Honored ONLY in local `development`/`test` (never bypasses `site_origins` in staging/production).
 
 ## 2. Anti-Bot: Honeypot, Turnstile & Rate Limiting

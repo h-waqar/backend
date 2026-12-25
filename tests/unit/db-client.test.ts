@@ -7,6 +7,7 @@ import {
   parseDatabaseSslMode,
   resolvePgSsl,
 } from '../../src/db/client.js';
+import { resolveMigrationTarget } from '../../src/db/migrate.js';
 
 const LOCAL_URL = 'postgresql://postgres:postgres@localhost:5433/backend_dev';
 const LOCAL_IPV6_URL = 'postgresql://postgres:postgres@[::1]:5433/backend_dev';
@@ -149,6 +150,52 @@ describe('db/client helpers', () => {
 
       const noVerify = new URL(normalizeConnectionString(LOCAL_URL, 'no-verify'));
       expect(noVerify.searchParams.get('sslmode')).toBe('no-verify');
+    });
+  });
+
+  describe('resolveMigrationTarget safety rails', () => {
+    const NEON_DIRECT_URL =
+      'postgresql://neondb_owner:secret@ep-cool-rain-12345.us-east-1.aws.neon.tech/neondb?sslmode=require';
+
+    it('allows local Postgres migrations without special flags', () => {
+      const target = resolveMigrationTarget({
+        DATABASE_URL: LOCAL_URL,
+        DATABASE_SSL: 'disable',
+      });
+      expect(target).toEqual({ connectionString: LOCAL_URL, sslMode: 'disable' });
+    });
+
+    it('refuses remote migrations locally unless DYNO, CI=true, or ALLOW_REMOTE_MIGRATIONS=true is set', () => {
+      expect(() =>
+        resolveMigrationTarget({
+          DATABASE_URL_UNPOOLED: NEON_DIRECT_URL,
+          DATABASE_URL: NEON_URL_REQUIRE,
+        }),
+      ).toThrow(/Refusing to run migrations against a non-local database/);
+
+      expect(
+        resolveMigrationTarget({
+          DATABASE_URL_UNPOOLED: NEON_DIRECT_URL,
+          DATABASE_URL: NEON_URL_REQUIRE,
+          DYNO: 'release.1234',
+        }),
+      ).toEqual({ connectionString: NEON_DIRECT_URL, sslMode: 'auto' });
+
+      expect(
+        resolveMigrationTarget({
+          DATABASE_URL_UNPOOLED: NEON_DIRECT_URL,
+          ALLOW_REMOTE_MIGRATIONS: 'true',
+        }),
+      ).toEqual({ connectionString: NEON_DIRECT_URL, sslMode: 'auto' });
+    });
+
+    it('refuses DDL migrations over pooled Neon hostnames (-pooler)', () => {
+      expect(() =>
+        resolveMigrationTarget({
+          DATABASE_URL: NEON_URL_REQUIRE,
+          DYNO: 'release.1234',
+        }),
+      ).toThrow(/pooled Neon hostname/i);
     });
   });
 });

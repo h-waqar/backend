@@ -1,5 +1,5 @@
 {
-  "id": "8d73e0cf-3f01-4c0a-b95a-b614f78253d2",
+  "id": "24c04048-2461-4ce5-a99e-e782a8896eb5",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -416,7 +416,7 @@
       "checkConstraints": {
         "site_origins_https_origin_chk": {
           "name": "site_origins_https_origin_chk",
-          "value": "\"site_origins\".\"origin\" = lower(btrim(\"site_origins\".\"origin\")) AND char_length(\"site_origins\".\"origin\") <= 261 AND \"site_origins\".\"origin\" ~ '^https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$'"
+          "value": "\"site_origins\".\"origin\" = lower(btrim(\"site_origins\".\"origin\")) AND char_length(\"site_origins\".\"origin\") <= 261 AND \"site_origins\".\"origin\" !~ '^https://[0-9]+(\\.[0-9]+){3}$' AND \"site_origins\".\"origin\" ~ '^https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$'"
         }
       },
       "isRLSEnabled": false
@@ -570,7 +570,7 @@
         },
         "sites_timezone_format_chk": {
           "name": "sites_timezone_format_chk",
-          "value": "\"sites\".\"timezone\" = 'UTC' OR \"sites\".\"timezone\" ~ '^[A-Za-z_]+(/[A-Za-z0-9_+.-]+){1,2}$'"
+          "value": "\"sites\".\"timezone\" = 'UTC' OR \"sites\".\"timezone\" ~ '^[A-Z][A-Za-z_]+(/[A-Za-z0-9_+.-]+){1,2}$'"
         },
         "sites_ref_prefix_format_chk": {
           "name": "sites_ref_prefix_format_chk",
@@ -859,7 +859,7 @@
         },
         "submissions_customer_email_chk": {
           "name": "submissions_customer_email_chk",
-          "value": "\"submissions\".\"customer_email\" IS NULL OR (\"submissions\".\"customer_email\" !~ '^[[:space:]]*$' AND \"submissions\".\"customer_email\" !~ '[\\r\\n]' AND char_length(\"submissions\".\"customer_email\") <= 254)"
+          "value": "\"submissions\".\"customer_email\" IS NULL OR (\"submissions\".\"customer_email\" = btrim(\"submissions\".\"customer_email\") AND char_length(\"submissions\".\"customer_email\") <= 254 AND \"submissions\".\"customer_email\" !~ '\\.\\.' AND \"submissions\".\"customer_email\" ~ '^[^[:space:]@,]+@[^[:space:]@,]+\\.[^[:space:]@,]+$')"
         },
         "submissions_payload_obj_chk": {
           "name": "submissions_payload_obj_chk",

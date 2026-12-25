@@ -78,7 +78,7 @@ export const sites = pgTable(
     check('sites_mode_chk', sql`${table.mode} IN ('demo', 'live', 'disabled')`),
     check(
       'sites_timezone_format_chk',
-      sql`${table.timezone} = 'UTC' OR ${table.timezone} ~ '^[A-Za-z_]+(/[A-Za-z0-9_+.-]+){1,2}$'`,
+      sql`${table.timezone} = 'UTC' OR ${table.timezone} ~ '^[A-Z][A-Za-z_]+(/[A-Za-z0-9_+.-]+){1,2}$'`,
     ),
     check('sites_ref_prefix_format_chk', sql`${table.referencePrefix} ~ '^[A-Z0-9]{2,6}$'`),
     check(
@@ -120,7 +120,7 @@ export const siteOrigins = pgTable(
     index('site_origins_site_id_idx').on(table.siteId),
     check(
       'site_origins_https_origin_chk',
-      sql`${table.origin} = lower(btrim(${table.origin})) AND char_length(${table.origin}) <= 261 AND ${table.origin} ~ '^https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$'`,
+      sql`${table.origin} = lower(btrim(${table.origin})) AND char_length(${table.origin}) <= 261 AND ${table.origin} !~ '^https://[0-9]+(\\.[0-9]+){3}$' AND ${table.origin} ~ '^https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$'`,
     ),
   ],
 );
@@ -214,7 +214,7 @@ export const submissions = pgTable(
     ),
     check(
       'submissions_customer_email_chk',
-      sql`${table.customerEmail} IS NULL OR (${table.customerEmail} !~ '^[[:space:]]*$' AND ${table.customerEmail} !~ '[\\r\\n]' AND char_length(${table.customerEmail}) <= 254)`,
+      sql`${table.customerEmail} IS NULL OR (${table.customerEmail} = btrim(${table.customerEmail}) AND char_length(${table.customerEmail}) <= 254 AND ${table.customerEmail} !~ '\\.\\.' AND ${table.customerEmail} ~ '^[^[:space:]@,]+@[^[:space:]@,]+\\.[^[:space:]@,]+$')`,
     ),
     check('submissions_payload_obj_chk', sql`jsonb_typeof(${table.payload}) = 'object'`),
     check(

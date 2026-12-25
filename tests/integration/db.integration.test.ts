@@ -18,6 +18,12 @@ import { parseEnv } from '../../src/lib/env.js';
 
 const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL?.trim() ?? '';
 
+if (process.env.CI === 'true' && !TEST_DATABASE_URL) {
+  throw new Error(
+    'TEST_DATABASE_URL must be configured when CI=true so Postgres 18 integration tests cannot silently skip.',
+  );
+}
+
 describe.skipIf(!TEST_DATABASE_URL)(
   'Postgres 18 integration: schema invariants & /health/ready',
   () => {
@@ -110,6 +116,21 @@ describe.skipIf(!TEST_DATABASE_URL)(
           }),
         ).rejects.toThrow();
 
+        // Lowercase non-canonical timezone rejected by DB CHECK
+        await expect(
+          handle.db.insert(sites).values({
+            slug: `bad-tz-${suffix}`,
+            name: 'Bad Timezone',
+            timezone: 'asia/karachi',
+            referencePrefix: `D${suffix.slice(0, 4).toUpperCase()}`,
+          }),
+        ).rejects.toThrow();
+
+        // IPv4 literal site_origins rejected by DB CHECK
+        await expect(
+          handle.db.insert(siteOrigins).values({ siteId: siteAId, origin: 'https://1.2.3.4' }),
+        ).rejects.toThrow();
+
         // 1:1 global uniqueness on site_origins.origin
         const originUrl = `https://site-${suffix}.example.com`;
         await handle.db.insert(siteOrigins).values({ siteId: siteAId, origin: originUrl });
@@ -142,6 +163,21 @@ describe.skipIf(!TEST_DATABASE_URL)(
             requestHash: reqHash,
           })
           .returning();
+
+        // Multi-address customerEmail (Reply-To injection vector) rejected by DB CHECK
+        await expect(
+          handle.db.insert(submissions).values({
+            siteId: siteAId,
+            formType: 'contact',
+            referenceId: `${prefixA}-2026-9M2K`,
+            modeAtCapture: 'demo',
+            customerName: 'Alex Rivera',
+            customerContact: '+1-555-0100',
+            customerEmail: 'a@example.com, b@example.com',
+            idempotencyKey: `idem-bad-email-${suffix}`,
+            requestHash: reqHash,
+          }),
+        ).rejects.toThrow();
 
         // Duplicate (site_id, idempotency_key) rejected
         await expect(
