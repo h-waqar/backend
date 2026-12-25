@@ -73,7 +73,7 @@ export const sites = pgTable(
     check('sites_slug_format_chk', sql`${table.slug} ~ '^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$'`),
     check(
       'sites_name_nonempty_chk',
-      sql`btrim(${table.name}) <> '' AND char_length(${table.name}) <= 160`,
+      sql`${table.name} !~ '^[[:space:]]*$' AND char_length(${table.name}) <= 160`,
     ),
     check('sites_mode_chk', sql`${table.mode} IN ('demo', 'live', 'disabled')`),
     check(
@@ -83,7 +83,7 @@ export const sites = pgTable(
     check('sites_ref_prefix_format_chk', sql`${table.referencePrefix} ~ '^[A-Z0-9]{2,6}$'`),
     check(
       'sites_notification_email_chk',
-      sql`${table.notificationEmail} IS NULL OR (${table.notificationEmail} = lower(btrim(${table.notificationEmail})) AND ${table.notificationEmail} ~ '^[^[:space:]@]+@[^[:space:]@]+\\.[^[:space:]@]+$')`,
+      sql`${table.notificationEmail} IS NULL OR (${table.notificationEmail} = lower(btrim(${table.notificationEmail})) AND char_length(${table.notificationEmail}) <= 254 AND ${table.notificationEmail} !~ '\\.\\.' AND ${table.notificationEmail} ~ '^[^[:space:]@,]+@[^[:space:]@,]+\\.[^[:space:]@,]+$')`,
     ),
     check(
       'sites_enabled_modules_chk',
@@ -150,7 +150,7 @@ export const testRecipients = pgTable(
       .where(sql`${table.revokedAt} IS NULL`),
     check(
       'test_recipients_email_chk',
-      sql`${table.email} = lower(btrim(${table.email})) AND ${table.email} ~ '^[^[:space:]@]+@[^[:space:]@]+\\.[^[:space:]@]+$'`,
+      sql`${table.email} = lower(btrim(${table.email})) AND char_length(${table.email}) <= 254 AND ${table.email} !~ '\\.\\.' AND ${table.email} ~ '^[^[:space:]@,]+@[^[:space:]@,]+\\.[^[:space:]@,]+$'`,
     ),
     check(
       'test_recipients_label_len_chk',
@@ -206,15 +206,15 @@ export const submissions = pgTable(
     check('submissions_mode_at_capture_chk', sql`${table.modeAtCapture} IN ('demo', 'live')`),
     check(
       'submissions_customer_name_chk',
-      sql`btrim(${table.customerName}) <> '' AND char_length(${table.customerName}) <= 160`,
+      sql`${table.customerName} !~ '^[[:space:]]*$' AND char_length(${table.customerName}) <= 160`,
     ),
     check(
       'submissions_customer_contact_chk',
-      sql`btrim(${table.customerContact}) <> '' AND char_length(${table.customerContact}) <= 160`,
+      sql`${table.customerContact} !~ '^[[:space:]]*$' AND char_length(${table.customerContact}) <= 160`,
     ),
     check(
       'submissions_customer_email_chk',
-      sql`${table.customerEmail} IS NULL OR (${table.customerEmail} !~ '[\\r\\n]' AND char_length(${table.customerEmail}) <= 254)`,
+      sql`${table.customerEmail} IS NULL OR (${table.customerEmail} !~ '^[[:space:]]*$' AND ${table.customerEmail} !~ '[\\r\\n]' AND char_length(${table.customerEmail}) <= 254)`,
     ),
     check('submissions_payload_obj_chk', sql`jsonb_typeof(${table.payload}) = 'object'`),
     check(
@@ -299,7 +299,7 @@ export const notificationOutbox = pgTable(
     check('notification_outbox_delivery_mode_chk', sql`${table.deliveryMode} IN ('demo', 'live')`),
     check(
       'notification_outbox_recipient_email_chk',
-      sql`${table.recipientEmail} = lower(btrim(${table.recipientEmail})) AND ${table.recipientEmail} ~ '^[^[:space:]@]+@[^[:space:]@]+\\.[^[:space:]@]+$'`,
+      sql`${table.recipientEmail} = lower(btrim(${table.recipientEmail})) AND char_length(${table.recipientEmail}) <= 254 AND ${table.recipientEmail} !~ '\\.\\.' AND ${table.recipientEmail} ~ '^[^[:space:]@,]+@[^[:space:]@,]+\\.[^[:space:]@,]+$'`,
     ),
     check('notification_outbox_provider_chk', sql`${table.provider} IN ('resend')`),
     check(

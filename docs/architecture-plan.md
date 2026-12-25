@@ -23,7 +23,7 @@
 
 ## 2. 5-Table Schema & Safety Invariants
 
-Defined in `src/db/schema.ts` and `drizzle/0000_dizzy_tana_nile.sql`. Uses **`text` + `CHECK` constraints exclusively (zero Postgres enums)** for painless migrations:
+Defined in `src/db/schema.ts` and `drizzle/0000_spotty_amphibian.sql`. Uses **`text` + `CHECK` constraints exclusively (zero Postgres enums)** for painless migrations:
 
 | Table | Role | Key Columns & Constraints |
 | --- | --- | --- |
@@ -38,11 +38,11 @@ Defined in `src/db/schema.ts` and `drizzle/0000_dizzy_tana_nile.sql`. Uses **`te
   - `demo` behaves like `live` end-to-end **except** emails route exclusively to active, non-revoked, non-expired `test_recipients` for that site—never `sites.notification_email`.
   - Enforced by two 3-column composite foreign keys on `notification_outbox` (`ON DELETE RESTRICT ON UPDATE RESTRICT`):
     1. `(site_id, submission_id, delivery_mode)` -> `submissions(site_id, id, mode_at_capture)` guarantees promoting a site to `live` never delivers historical `demo` captures as `live`.
-    2. `(site_id, test_recipient_id, recipient_email)` -> `test_recipients(site_id, id, email)` paired with `notification_outbox_demo_recipient_chk` (`demo` requires non-null `test_recipient_id`; `live` requires `NULL`) blocks cross-site or unapproved demo recipients at the DB engine level.
+    2. `(site_id, test_recipient_id, recipient_email)` -> `test_recipients(site_id, id, email)` paired with `notification_outbox_demo_recipient_chk` (`demo` requires non-null `test_recipient_id`; `live` requires `NULL`) enforces tenant and recipient-identity binding at the DB engine level; Step 2 enqueue and pre-send worker checks enforce non-revoked and non-expired status.
 - **Demo Daily Caps & Kill-Switch:**
   - Per-site (`sites.demo_email_daily_limit`) + global 24h demo caps prevent demo traffic from exhausting Resend quota.
-  - `ALLOW_LIVE_DELIVERY` defaults to `false` across `development`, `test`, and `staging` (explicitly forbidden on `APP_ENV=staging`; `true` ONLY in Heroku Production).
-- **Required IANA Timezone:** `sites.timezone` has no DB or code default; validated in-memory via `isValidIanaTimeZone` (`Intl.supportedValuesOf('timeZone')` + `'UTC'`).
+  - `ALLOW_LIVE_DELIVERY` defaults to `false` and is rejected at startup unless both `NODE_ENV=production` and `APP_ENV=production`.
+- **Required IANA Timezone:** `sites.timezone` has no DB or code default; validated in-memory via `isValidIanaTimeZone` (`Intl.supportedValuesOf('timeZone')` + `Intl.DateTimeFormat`).
 
 ## 3. Health, Security & Secret Hygiene
 
@@ -61,7 +61,7 @@ Defined in `src/db/schema.ts` and `drizzle/0000_dizzy_tana_nile.sql`. Uses **`te
 
 ### Step 1: Foundation — Complete
 - Archived legacy lead-capture API at tag `archive/lead-capture-v1` and removed legacy lead, niche, Discord, and v1 admin code.
-- Implemented the 5-table `text` + `CHECK` Drizzle schema and initial Postgres 18 migration (`drizzle/0000_dizzy_tana_nile.sql`).
+- Implemented the 5-table `text` + `CHECK` Drizzle schema and initial Postgres 18 migration (`drizzle/0000_spotty_amphibian.sql`).
 - Hardened remote Postgres TLS, placeholder-secret rejection, `/health` & `/health/ready`, Docker Compose Postgres 18, and GitHub Actions CI.
 
 ### Step 2: Forms, Resend Outbox, Turnstile & Minimal Admin

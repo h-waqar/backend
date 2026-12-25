@@ -19,6 +19,13 @@ describe('reference-id & hashing utilities', () => {
         expect(suffix).not.toMatch(/[0O1IL]/);
       }
     });
+
+    it('rejects invalid prefixes and invalid Date inputs', () => {
+      for (const badPrefix of ['', 'A', '#GW', 'TOOLONG', 'G-W']) {
+        expect(() => generateReferenceId(badPrefix)).toThrow(/Reference prefix/);
+      }
+      expect(() => generateReferenceId('GW', new Date('not-a-date'))).toThrow(/valid Date/);
+    });
   });
 
   describe('hashRequestPayload', () => {
@@ -77,10 +84,23 @@ describe('reference-id & hashing utilities', () => {
       circular.self = circular;
       expect(() => hashRequestPayload(circular)).toThrow(/maximum nesting depth/i);
     });
+
+    it('handles __proto__ keys safely, serializes invalid Dates as null, and rejects BigInt / bad maxDepth', () => {
+      const withProtoKey = JSON.parse('{"__proto__":{"polluted":true}}') as Record<string, unknown>;
+      expect(hashRequestPayload(withProtoKey)).not.toBe(hashRequestPayload({}));
+
+      expect(hashRequestPayload({ when: new Date('invalid') })).toBe(
+        hashRequestPayload({ when: null }),
+      );
+
+      expect(() => hashRequestPayload({ count: 1n })).toThrow(/BigInt/);
+      expect(() => hashRequestPayload({ a: 1 }, -1)).toThrow(/maxDepth/);
+      expect(() => hashRequestPayload({ a: 1 }, 1.5)).toThrow(/maxDepth/);
+    });
   });
 
   describe('hashClientIp', () => {
-    it('returns deterministic HMAC-SHA256 hex digests and null on empty input', () => {
+    it('returns deterministic HMAC-SHA256 hex digests, lowercases IPv6, and returns null on empty input', () => {
       const h1 = hashClientIp(' 203.0.113.42 ', 'salt-one');
       const h2 = hashClientIp('203.0.113.42', 'salt-one');
       const h3 = hashClientIp('203.0.113.42', 'salt-two');
@@ -89,6 +109,7 @@ describe('reference-id & hashing utilities', () => {
       expect(h1).toBe(h2);
       expect(h1).not.toBe(h3);
 
+      expect(hashClientIp('2001:DB8::1', 'salt-one')).toBe(hashClientIp('2001:db8::1', 'salt-one'));
       expect(hashClientIp(undefined, 'salt-one')).toBeNull();
       expect(hashClientIp('   ', 'salt-one')).toBeNull();
     });

@@ -1,3 +1,4 @@
+import type { FastifyBaseLogger } from 'fastify';
 import { buildApp } from './app.js';
 import { createDatabase } from './db/client.js';
 import { loadEnv } from './lib/env.js';
@@ -5,16 +6,25 @@ import { loadEnv } from './lib/env.js';
 async function start(): Promise<void> {
   const env = loadEnv();
 
+  let appLogger: FastifyBaseLogger | null = null;
   const database = createDatabase({
     connectionString: env.databaseUrl,
     sslMode: env.databaseSsl,
     max: 10,
+    onPoolError: (err) => {
+      if (appLogger) {
+        appLogger.warn({ err }, 'Idle database pool client error');
+      } else {
+        console.warn('[db] idle pool client error:', err.message);
+      }
+    },
   });
 
   const { app } = await buildApp({
     env,
     db: database.db,
   });
+  appLogger = app.log;
 
   let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {

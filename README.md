@@ -14,7 +14,7 @@ Designed to power client and demo websites (**forms** first; **calculators** and
 
 ## Database Schema (5 Tables, `text` + `CHECK`, Zero PG Enums)
 
-Defined in [`src/db/schema.ts`](src/db/schema.ts) and [`drizzle/0000_dizzy_tana_nile.sql`](drizzle/0000_dizzy_tana_nile.sql):
+Defined in [`src/db/schema.ts`](src/db/schema.ts) and [`drizzle/0000_spotty_amphibian.sql`](drizzle/0000_spotty_amphibian.sql):
 
 | Table | Purpose & Key Constraints |
 | --- | --- |
@@ -22,7 +22,7 @@ Defined in [`src/db/schema.ts`](src/db/schema.ts) and [`drizzle/0000_dizzy_tana_
 | `site_origins` | 1:1 globally unique lowercase `https://` origin-to-site binding (`ON DELETE RESTRICT`). |
 | `test_recipients` | Per-site allowlist of approved demo email recipients (`site_id`, lowercase `email`, optional `label`, `expires_at`, `revoked_at`). |
 | `submissions` | Form submissions (`site_id`, `form_type`, unique bare `reference_id`, immutable `mode_at_capture` `demo \| live`, customer fields, `payload` JSONB, `idempotency_key`, SHA-256 `request_hash`, optional `payload_fingerprint`, `client_ip_hash`). |
-| `notification_outbox` | Transactional email outbox (`id` reused as Resend `Idempotency-Key`, `delivery_mode`, `test_recipient_id`, `recipient_email`, `provider = 'resend'`, `status`: `pending \| processing \| sent \| dead_letter \| cancelled`, retry & lease columns). Two 3-column composite FKs (`(site_id, submission_id, delivery_mode)` → `submissions` and `(site_id, test_recipient_id, recipient_email)` → `test_recipients`) enforce demo containment at the DB engine level. |
+| `notification_outbox` | Transactional email outbox (`id` reused as Resend `Idempotency-Key`, `delivery_mode`, `test_recipient_id`, `recipient_email`, `provider = 'resend'`, `status`: `pending \| processing \| sent \| dead_letter \| cancelled`, retry & lease columns). Two 3-column composite FKs (`(site_id, submission_id, delivery_mode)` → `submissions` and `(site_id, test_recipient_id, recipient_email)` → `test_recipients`) enforce tenant, mode, and recipient-identity binding at the DB engine level; Step 2 enqueue & pre-send checks enforce non-revoked/non-expired recipient status. |
 
 ---
 
@@ -85,6 +85,6 @@ npm test            # full suite against local Postgres 18
   - `ADMIN_API_KEY` — high-entropy Bearer key for admin endpoints (`>= 32` chars).
   - `HEALTH_READY_TOKEN` — dedicated Bearer token for `GET /health/ready` (`>= 32` chars, distinct from `ADMIN_API_KEY`).
   - `IP_HASH_SALT` — high-entropy salt for HMAC-SHA256 client IP hashing (`>= 16` chars).
-  - `ALLOW_LIVE_DELIVERY` — keep `false` on `development`, `test`, and `staging` (enforced forbidden when `APP_ENV=staging`); set `true` **only** in Heroku Production.
-  - Published/placeholder dev secrets, low-entropy secrets, `HEALTH_READY_TOKEN === ADMIN_API_KEY`, and `EXTRA_ALLOWED_ORIGINS` are rejected at startup outside local `development` and `test`.
+  - `ALLOW_LIVE_DELIVERY` — keep `false` on `development`, `test`, and `staging` (strictly forbidden unless both `NODE_ENV=production` and `APP_ENV=production`).
+  - Published/placeholder dev secrets, low-entropy secrets, reused secrets across `ADMIN_API_KEY`/`HEALTH_READY_TOKEN`/`IP_HASH_SALT`, and `EXTRA_ALLOWED_ORIGINS` are rejected at startup outside local `development` and `test`.
 - **PII-Safe Branching:** Create Neon non-production branches with `--schema-only` so production submissions are never cloned into staging or dev.

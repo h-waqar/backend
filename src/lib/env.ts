@@ -10,7 +10,7 @@ import {
 const DEV_ADMIN_API_KEY_FALLBACK = 'dev-only-admin-key-do-not-use-in-production-32ch';
 const DEV_HEALTH_READY_TOKEN_FALLBACK = 'dev-only-health-ready-token-do-not-use-in-prod-32';
 const DEV_IP_HASH_SALT_FALLBACK = 'dev-only-ip-hash-salt-do-not-use-prod';
-const LEGACY_DEV_ENCRYPTION_KEY_FALLBACK =
+const LEGACY_V1_HEX_PLACEHOLDER =
   '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
 export const PUBLISHED_PLACEHOLDER_SECRETS: ReadonlySet<string> = new Set(
@@ -19,8 +19,8 @@ export const PUBLISHED_PLACEHOLDER_SECRETS: ReadonlySet<string> = new Set(
     DEV_ADMIN_API_KEY_FALLBACK,
     DEV_HEALTH_READY_TOKEN_FALLBACK,
     DEV_IP_HASH_SALT_FALLBACK,
-    // Legacy fallback constants
-    LEGACY_DEV_ENCRYPTION_KEY_FALLBACK,
+    // Legacy v1 hex placeholder constant
+    LEGACY_V1_HEX_PLACEHOLDER,
     // Current & legacy .env.example placeholder values
     'dev-admin-key-change-me-in-production-32chars',
     'dev-health-ready-token-change-me-in-production-32chars',
@@ -36,6 +36,8 @@ const PLACEHOLDER_SECRET_PATTERN =
   /(change[-_]?me|do[-_]?not[-_]?use|placeholder|example[-_]?secret|replace[-_]?me)/i;
 const PLACEHOLDER_PREFIX_PATTERN = /^(dev|test|ci|local|dummy|sample|default)[-_]/i;
 const MIN_SECRET_DISTINCT_CHARS = 10;
+const IANA_TIMEZONE_SHAPE = /^[A-Za-z_]+(\/[A-Za-z0-9_+.-]+){1,2}$/;
+const IPV4_LITERAL_PATTERN = /^\d+(\.\d+){3}$/;
 
 const optionalBlankToUndefined = (value: unknown): unknown =>
   typeof value === 'string' && value.trim().length === 0 ? undefined : value;
@@ -43,6 +45,16 @@ const optionalBlankToUndefined = (value: unknown): unknown =>
 const booleanFlagSchema = z
   .union([z.boolean(), z.string()])
   .optional()
+  .superRefine((value, ctx) => {
+    if (value === undefined || typeof value === 'boolean') return;
+    const normalized = value.trim().toLowerCase();
+    if (normalized !== '' && normalized !== 'true' && normalized !== 'false') {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Must be "true" or "false".',
+      });
+    }
+  })
   .transform((value) => {
     if (typeof value === 'boolean') return value;
     if (typeof value !== 'string') return false;
@@ -73,7 +85,7 @@ const rawEnvSchema = z.object({
   ADMIN_API_KEY: z.string().optional(),
   HEALTH_READY_TOKEN: z.string().optional(),
   IP_HASH_SALT: z.string().optional(),
-  // Hard environment kill switch: ONLY Heroku Production should set ALLOW_LIVE_DELIVERY=true.
+  // Hard environment kill switch: ONLY Heroku Production (NODE_ENV=production & APP_ENV=production) may set true.
   ALLOW_LIVE_DELIVERY: booleanFlagSchema,
   TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(10).default(1),
   EXTRA_ALLOWED_ORIGINS: z.string().optional().default(''),
@@ -117,11 +129,29 @@ function getSupportedTimeZones(): ReadonlySet<string> {
   return supportedTimeZonesCache;
 }
 
+/**
+ * Validates canonical IANA timezone names (e.g. `UTC`, `Asia/Karachi`, `Asia/Kolkata`,
+ * `America/Indiana/Indianapolis`, `Europe/Kyiv`) while rejecting legacy abbreviations
+ * such as `CST`, `GMT`, or `EST5EDT`.
+ */
 export function isValidIanaTimeZone(value: string): boolean {
   if (typeof value !== 'string' || value.length === 0 || value !== value.trim()) {
     return false;
   }
-  return getSupportedTimeZones().has(value);
+  if (value !== 'UTC' && !IANA_TIMEZONE_SHAPE.test(value)) {
+    return false;
+  }
+  if (getSupportedTimeZones().has(value)) {
+    return true;
+  }
+  try {
+    // Handles modern IANA canonical names (e.g. Asia/Kolkata, Europe/Kyiv) that V8's
+    // CLDR-backed Intl.supportedValuesOf lists under legacy aliases.
+    new Intl.DateTimeFormat('en-US', { timeZone: value });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function normalizeOrigin(raw: string, options: { allowHttp?: boolean } = {}): string | null {
@@ -139,7 +169,14 @@ export function normalizeOrigin(raw: string, options: { allowHttp?: boolean } = 
 export function normalizeHostname(raw: string): string | null {
   let candidate = raw.trim().toLowerCase();
   if (candidate.endsWith('.')) candidate = candidate.slice(0, -1);
-  if (candidate.includes('://') || candidate.includes('/') || candidate.includes(':')) {
+  if (
+    candidate.length === 0 ||
+    candidate.length > 253 ||
+    candidate.includes('://') ||
+    candidate.includes('/') ||
+    candidate.includes(':') ||
+    IPV4_LITERAL_PATTERN.test(candidate)
+  ) {
     return null;
   }
   if (
@@ -150,13 +187,23 @@ export function normalizeHostname(raw: string): string | null {
   return candidate;
 }
 
-function parseOriginList(raw: string, allowHttp: boolean): string[] {
-  return raw
+function parseOriginList(envName: string, raw: string, allowHttp: boolean): string[] {
+  const entries = raw
     .split(',')
     .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0)
-    .map((entry) => normalizeOrigin(entry, { allowHttp }))
-    .filter((origin): origin is string => origin !== null);
+    .filter((entry) => entry.length > 0);
+
+  const normalizedOrigins: string[] = [];
+  for (const entry of entries) {
+    const normalized = normalizeOrigin(entry, { allowHttp });
+    if (!normalized) {
+      throw new Error(
+        `Invalid origin "${entry}" in ${envName}. Expected ${allowHttp ? 'http(s)://' : 'https://'} origin.`,
+      );
+    }
+    normalizedOrigins.push(normalized);
+  }
+  return normalizedOrigins;
 }
 
 function assertStrongSecret(name: string, value: string, minLength: number): void {
@@ -199,9 +246,21 @@ export function parseEnv(source: NodeJS.ProcessEnv): AppEnv {
     );
   }
 
-  if (raw.ALLOW_LIVE_DELIVERY && effectiveAppEnv === 'staging') {
+  if (
+    raw.NODE_ENV !== 'production' &&
+    (raw.APP_ENV === 'staging' || raw.APP_ENV === 'production')
+  ) {
     throw new Error(
-      'Contradictory environment configuration: ALLOW_LIVE_DELIVERY=true is forbidden when APP_ENV="staging".',
+      `Contradictory environment configuration: APP_ENV="${raw.APP_ENV}" requires NODE_ENV="production".`,
+    );
+  }
+
+  if (
+    raw.ALLOW_LIVE_DELIVERY &&
+    (raw.NODE_ENV !== 'production' || effectiveAppEnv !== 'production')
+  ) {
+    throw new Error(
+      'ALLOW_LIVE_DELIVERY=true is only permitted when NODE_ENV="production" and APP_ENV="production".',
     );
   }
 
@@ -224,6 +283,12 @@ export function parseEnv(source: NodeJS.ProcessEnv): AppEnv {
     if (healthReadyToken === adminApiKey) {
       throw new Error(
         'HEALTH_READY_TOKEN must be distinct from ADMIN_API_KEY outside local development/test.',
+      );
+    }
+
+    if (ipHashSalt === adminApiKey || ipHashSalt === healthReadyToken) {
+      throw new Error(
+        'IP_HASH_SALT must be distinct from ADMIN_API_KEY and HEALTH_READY_TOKEN outside local development/test.',
       );
     }
 
@@ -258,17 +323,28 @@ export function parseEnv(source: NodeJS.ProcessEnv): AppEnv {
     );
   }
 
-  // Fail fast on insecure URL sslmode query parameters for non-local hosts
-  resolvePgSsl(raw.DATABASE_URL, raw.DATABASE_SSL);
-  if (raw.DATABASE_URL_UNPOOLED !== null) {
-    resolvePgSsl(raw.DATABASE_URL_UNPOOLED, raw.DATABASE_SSL);
+  // Fail fast on insecure URL sslmode/ssl/host query parameters and forbid unverified TLS outside local dev/test
+  const resolvedPrimarySsl = resolvePgSsl(raw.DATABASE_URL, raw.DATABASE_SSL);
+  const resolvedUnpooledSsl =
+    raw.DATABASE_URL_UNPOOLED !== null
+      ? resolvePgSsl(raw.DATABASE_URL_UNPOOLED, raw.DATABASE_SSL)
+      : null;
+
+  if (!isLocalDevOrTest && (resolvedPrimarySsl === false || resolvedUnpooledSsl === false)) {
+    throw new Error(
+      'Unencrypted PostgreSQL connections are forbidden outside local development/test.',
+    );
   }
 
   const extraAllowedOrigins = isLocalDevOrTest
-    ? parseOriginList(raw.EXTRA_ALLOWED_ORIGINS, true)
+    ? parseOriginList('EXTRA_ALLOWED_ORIGINS', raw.EXTRA_ALLOWED_ORIGINS, true)
     : [];
-  const adminAllowedOrigins = parseOriginList(raw.ADMIN_ALLOWED_ORIGINS, isLocalDevOrTest);
-  const defaultLogLevel = raw.NODE_ENV === 'test' ? 'silent' : 'info';
+  const adminAllowedOrigins = parseOriginList(
+    'ADMIN_ALLOWED_ORIGINS',
+    raw.ADMIN_ALLOWED_ORIGINS,
+    isLocalDevOrTest,
+  );
+  const defaultLogLevel = raw.NODE_ENV === 'test' && isLocalDevOrTest ? 'silent' : 'info';
 
   return {
     nodeEnv: raw.NODE_ENV,

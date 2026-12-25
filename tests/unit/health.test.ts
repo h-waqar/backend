@@ -110,6 +110,8 @@ describe('health routes and global HTTP contract', () => {
         {},
         { authorization: 'Basic dXNlcjpwYXNz' },
         { authorization: 'Bearer ' },
+        { authorization: `Bearer  ${TEST_HEALTH_TOKEN}` },
+        { authorization: `Bearer ${TEST_HEALTH_TOKEN} ` },
         { authorization: 'Bearer wrong-token-value' },
         { authorization: `Bearer ${TEST_ADMIN_KEY}` },
       ];
@@ -123,10 +125,27 @@ describe('health routes and global HTTP contract', () => {
 
         expect(res.statusCode).toBe(401);
         expect(res.json()).toEqual({ ok: false, message: 'Unauthorized.' });
+        expect(res.headers['www-authenticate']).toBe('Bearer');
         expect(res.headers['cache-control']).toBe('no-store');
       }
 
       expect(executeSpy).toHaveBeenCalledTimes(0);
+    });
+
+    it('accepts RFC 9110 case-insensitive Bearer scheme on GET /health/ready', async () => {
+      const { app, executeSpy } = await makeApp();
+
+      const res = await app.inject({
+        method: 'GET',
+        url: '/health/ready',
+        headers: {
+          authorization: `bearer ${TEST_HEALTH_TOKEN}`,
+        },
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual({ ok: true, status: 'ready', db: 'ok' });
+      expect(executeSpy).toHaveBeenCalledTimes(1);
     });
 
     it('returns 200 { ok: true, status: "ready", db: "ok" } when Bearer matches HEALTH_READY_TOKEN and all 5 tables exist', async () => {
@@ -203,9 +222,27 @@ describe('health routes and global HTTP contract', () => {
         ok: false,
         message: 'Database schema is not ready.',
       });
+
+      for (const badAlive of [0, false, null, undefined]) {
+        const { app: badAliveApp } = await makeApp(async () => ({
+          rows: [buildReadyRow({ alive: badAlive })],
+        }));
+        const badRes = await badAliveApp.inject({
+          method: 'GET',
+          url: '/health/ready',
+          headers: {
+            authorization: `Bearer ${TEST_HEALTH_TOKEN}`,
+          },
+        });
+        expect(badRes.statusCode).toBe(503);
+        expect(badRes.json()).toEqual({
+          ok: false,
+          message: 'Database schema is not ready.',
+        });
+      }
     });
 
-    it('enforces per-IP rate limiting (30 req/min) on GET /health/ready', async () => {
+    it('enforces per-IP rate limiting (30 req/min) on GET /health/ready for both auth and unauth calls', async () => {
       const { app } = await makeApp();
 
       for (let i = 0; i < 30; i += 1) {
@@ -228,10 +265,21 @@ describe('health routes and global HTTP contract', () => {
       });
 
       expect(limitedRes.statusCode).toBe(429);
+      expect(limitedRes.headers['cache-control']).toBe('no-store');
       expect(limitedRes.json()).toEqual({
         ok: false,
         message: 'Too many requests. Please wait a minute and try again.',
       });
+
+      const { app: unauthApp, executeSpy } = await makeApp();
+      for (let i = 0; i < 30; i += 1) {
+        const res = await unauthApp.inject({ method: 'GET', url: '/health/ready' });
+        expect(res.statusCode).toBe(401);
+      }
+      const unauthLimited = await unauthApp.inject({ method: 'GET', url: '/health/ready' });
+      expect(unauthLimited.statusCode).toBe(429);
+      expect(unauthLimited.headers['cache-control']).toBe('no-store');
+      expect(executeSpy).toHaveBeenCalledTimes(0);
     });
   });
 
@@ -291,17 +339,33 @@ describe('health routes and global HTTP contract', () => {
         message: 'Request payload is too large.',
       });
 
-      // 415 invalid Content-Type
-      const badContentTypeRes = await app.inject({
-        method: 'POST',
-        url: '/__test/echo',
-        headers: { 'content-type': 'application/xml' },
-        payload: '<lead><name>Test</name></lead>',
+      // 415 invalid Content-Type (both application/xml and CORS simple-request text/plain)
+      for (const [contentType, payload] of [
+        ['application/xml', '<submission><name>Test</name></submission>'],
+        ['text/plain', '{"name":"Test"}'],
+      ] as const) {
+        const badContentTypeRes = await app.inject({
+          method: 'POST',
+          url: '/__test/echo',
+          headers: { 'content-type': contentType },
+          payload,
+        });
+        expect(badContentTypeRes.statusCode).toBe(415);
+        expect(badContentTypeRes.json()).toEqual({
+          ok: false,
+          message: 'Content-Type must be application/json.',
+        });
+      }
+
+      // 400 malformed URL triggers frameworkErrors with uniform { ok: false, message }
+      const badUrlRes = await app.inject({
+        method: 'GET',
+        url: '/%E0%A4%A',
       });
-      expect(badContentTypeRes.statusCode).toBe(415);
-      expect(badContentTypeRes.json()).toEqual({
+      expect(badUrlRes.statusCode).toBe(400);
+      expect(badUrlRes.json()).toEqual({
         ok: false,
-        message: 'Content-Type must be application/json.',
+        message: 'Invalid request URL.',
       });
 
       // 500 unhandled error does not leak internal error text

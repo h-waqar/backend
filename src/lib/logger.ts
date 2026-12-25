@@ -3,7 +3,7 @@ import type { PinoLoggerOptions } from 'fastify/types/logger.js';
 import type { AppEnv } from './env.js';
 
 export function buildLoggerOptions(
-  env: Pick<AppEnv, 'nodeEnv' | 'logLevel'>,
+  env: Pick<AppEnv, 'nodeEnv' | 'isLocalDevOrTest' | 'logLevel'>,
 ): (FastifyLoggerOptions & PinoLoggerOptions) | boolean {
   if (env.logLevel === 'silent') {
     return false;
@@ -15,6 +15,14 @@ export function buildLoggerOptions(
       paths: [
         'req.headers.authorization',
         'req.headers.cookie',
+        'res.headers["set-cookie"]',
+        'adminApiKey',
+        'healthReadyToken',
+        'ipHashSalt',
+        'resendApiKey',
+        'turnstileSecretKey',
+        'databaseUrl',
+        'databaseUrlUnpooled',
         '*.adminApiKey',
         '*.healthReadyToken',
         '*.ipHashSalt',
@@ -25,7 +33,7 @@ export function buildLoggerOptions(
       ],
       censor: '[REDACTED]',
     },
-    ...(env.nodeEnv === 'development'
+    ...(env.isLocalDevOrTest && env.nodeEnv === 'development'
       ? {
           transport: {
             target: 'pino-pretty',

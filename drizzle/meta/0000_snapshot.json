@@ -1,5 +1,5 @@
 {
-  "id": "e7a64ec0-03af-4da7-aac3-f1284c5ac04d",
+  "id": "8d73e0cf-3f01-4c0a-b95a-b614f78253d2",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -299,7 +299,7 @@
         },
         "notification_outbox_recipient_email_chk": {
           "name": "notification_outbox_recipient_email_chk",
-          "value": "\"notification_outbox\".\"recipient_email\" = lower(btrim(\"notification_outbox\".\"recipient_email\")) AND \"notification_outbox\".\"recipient_email\" ~ '^[^[:space:]@]+@[^[:space:]@]+\\.[^[:space:]@]+$'"
+          "value": "\"notification_outbox\".\"recipient_email\" = lower(btrim(\"notification_outbox\".\"recipient_email\")) AND char_length(\"notification_outbox\".\"recipient_email\") <= 254 AND \"notification_outbox\".\"recipient_email\" !~ '\\.\\.' AND \"notification_outbox\".\"recipient_email\" ~ '^[^[:space:]@,]+@[^[:space:]@,]+\\.[^[:space:]@,]+$'"
         },
         "notification_outbox_provider_chk": {
           "name": "notification_outbox_provider_chk",
@@ -562,7 +562,7 @@
         },
         "sites_name_nonempty_chk": {
           "name": "sites_name_nonempty_chk",
-          "value": "btrim(\"sites\".\"name\") <> '' AND char_length(\"sites\".\"name\") <= 160"
+          "value": "\"sites\".\"name\" !~ '^[[:space:]]*$' AND char_length(\"sites\".\"name\") <= 160"
         },
         "sites_mode_chk": {
           "name": "sites_mode_chk",
@@ -578,7 +578,7 @@
         },
         "sites_notification_email_chk": {
           "name": "sites_notification_email_chk",
-          "value": "\"sites\".\"notification_email\" IS NULL OR (\"sites\".\"notification_email\" = lower(btrim(\"sites\".\"notification_email\")) AND \"sites\".\"notification_email\" ~ '^[^[:space:]@]+@[^[:space:]@]+\\.[^[:space:]@]+$')"
+          "value": "\"sites\".\"notification_email\" IS NULL OR (\"sites\".\"notification_email\" = lower(btrim(\"sites\".\"notification_email\")) AND char_length(\"sites\".\"notification_email\") <= 254 AND \"sites\".\"notification_email\" !~ '\\.\\.' AND \"sites\".\"notification_email\" ~ '^[^[:space:]@,]+@[^[:space:]@,]+\\.[^[:space:]@,]+$')"
         },
         "sites_enabled_modules_chk": {
           "name": "sites_enabled_modules_chk",
@@ -851,15 +851,15 @@
         },
         "submissions_customer_name_chk": {
           "name": "submissions_customer_name_chk",
-          "value": "btrim(\"submissions\".\"customer_name\") <> '' AND char_length(\"submissions\".\"customer_name\") <= 160"
+          "value": "\"submissions\".\"customer_name\" !~ '^[[:space:]]*$' AND char_length(\"submissions\".\"customer_name\") <= 160"
         },
         "submissions_customer_contact_chk": {
           "name": "submissions_customer_contact_chk",
-          "value": "btrim(\"submissions\".\"customer_contact\") <> '' AND char_length(\"submissions\".\"customer_contact\") <= 160"
+          "value": "\"submissions\".\"customer_contact\" !~ '^[[:space:]]*$' AND char_length(\"submissions\".\"customer_contact\") <= 160"
         },
         "submissions_customer_email_chk": {
           "name": "submissions_customer_email_chk",
-          "value": "\"submissions\".\"customer_email\" IS NULL OR (\"submissions\".\"customer_email\" !~ '[\\r\\n]' AND char_length(\"submissions\".\"customer_email\") <= 254)"
+          "value": "\"submissions\".\"customer_email\" IS NULL OR (\"submissions\".\"customer_email\" !~ '^[[:space:]]*$' AND \"submissions\".\"customer_email\" !~ '[\\r\\n]' AND char_length(\"submissions\".\"customer_email\") <= 254)"
         },
         "submissions_payload_obj_chk": {
           "name": "submissions_payload_obj_chk",
@@ -999,7 +999,7 @@
       "checkConstraints": {
         "test_recipients_email_chk": {
           "name": "test_recipients_email_chk",
-          "value": "\"test_recipients\".\"email\" = lower(btrim(\"test_recipients\".\"email\")) AND \"test_recipients\".\"email\" ~ '^[^[:space:]@]+@[^[:space:]@]+\\.[^[:space:]@]+$'"
+          "value": "\"test_recipients\".\"email\" = lower(btrim(\"test_recipients\".\"email\")) AND char_length(\"test_recipients\".\"email\") <= 254 AND \"test_recipients\".\"email\" !~ '\\.\\.' AND \"test_recipients\".\"email\" ~ '^[^[:space:]@,]+@[^[:space:]@,]+\\.[^[:space:]@,]+$'"
         },
         "test_recipients_label_len_chk": {
           "name": "test_recipients_label_len_chk",

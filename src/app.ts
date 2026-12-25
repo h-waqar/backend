@@ -1,6 +1,6 @@
 import helmet from '@fastify/helmet';
 import rateLimit from '@fastify/rate-limit';
-import Fastify, { type FastifyError, type FastifyInstance } from 'fastify';
+import Fastify, { type FastifyError, type FastifyInstance, type FastifyReply } from 'fastify';
 import type { AppDatabase } from './db/client.js';
 import type { AppEnv } from './lib/env.js';
 import { buildLoggerOptions } from './lib/logger.js';
@@ -25,9 +25,24 @@ export async function buildApp(options: BuildAppOptions): Promise<AppContext> {
         : (_address: string, hop: number) => hop < env.trustProxyHops,
     bodyLimit: 32_768, // 32 KB protects JSONB columns against oversized payloads
     logger: buildLoggerOptions(env),
+    // Guarantee uniform `{ ok: false, message }` even on framework-level router errors (e.g. FST_ERR_BAD_URL)
+    frameworkErrors: (err, request, reply) => {
+      const untypedReply = reply as unknown as FastifyReply;
+      if (err.code === 'FST_ERR_BAD_URL' || err.statusCode === 400) {
+        return untypedReply.code(400).send({
+          ok: false,
+          message: 'Invalid request URL.',
+        });
+      }
+      request.log.error({ err }, 'Unhandled Fastify framework error');
+      return untypedReply.code(500).send({
+        ok: false,
+        message: 'Something went wrong while processing your request. Please try again.',
+      });
+    },
   });
 
-  if (env.usedDevSecretFallback && env.nodeEnv === 'development') {
+  if (env.usedDevSecretFallback && env.isLocalDevOrTest && env.nodeEnv === 'development') {
     app.log.warn(
       'Using development fallback secrets (ADMIN_API_KEY / HEALTH_READY_TOKEN / IP_HASH_SALT). Set real per-environment secrets in Heroku Config Vars.',
     );
@@ -47,6 +62,10 @@ export async function buildApp(options: BuildAppOptions): Promise<AppContext> {
       return error;
     },
   });
+
+  // Enforce strict JSON-only payloads: remove Fastify's built-in text/plain parser
+  // so CORS simple-request `text/plain` bodies are rejected with 415.
+  app.removeContentTypeParser('text/plain');
 
   // Allow empty body with Content-Type: application/json while delegating non-empty JSON
   // to Fastify's secure parser (prototype-pollution protected).

@@ -20,8 +20,8 @@ export interface CreateDatabaseOptions {
 }
 
 const LOCAL_DB_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
-const INSECURE_URL_SSL_MODES = new Set(['disable', 'allow', 'no-verify']);
-const UPGRADEABLE_REMOTE_URL_SSL_MODES = new Set(['require', 'prefer', 'verify-ca']);
+const ALLOWED_REMOTE_URL_SSL_MODES = new Set(['require', 'prefer', 'verify-ca', 'verify-full']);
+const INSECURE_SSL_FLAG_VALUES = new Set(['0', 'false', 'no', 'off', 'no-verify', 'disable']);
 
 export function parseDatabaseSslMode(raw: string | undefined): DatabaseSslMode {
   if (raw === undefined || raw.trim().length === 0) {
@@ -45,9 +45,54 @@ export function isLocalDbHost(hostname: string): boolean {
   return LOCAL_DB_HOSTS.has(hostname.trim().toLowerCase());
 }
 
+function getQueryParamValuesCaseInsensitive(params: URLSearchParams, targetKey: string): string[] {
+  const lower = targetKey.toLowerCase();
+  const values: string[] = [];
+  for (const [key, value] of params.entries()) {
+    if (key.toLowerCase() === lower) {
+      values.push(value.trim().toLowerCase());
+    }
+  }
+  return values;
+}
+
+function deleteQueryParamsCaseInsensitive(params: URLSearchParams, targetKey: string): void {
+  const lower = targetKey.toLowerCase();
+  for (const key of [...params.keys()]) {
+    if (key.toLowerCase() === lower) {
+      params.delete(key);
+    }
+  }
+}
+
+function parseValidatedPgUrl(connectionString: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(connectionString);
+  } catch {
+    throw new Error('Invalid PostgreSQL connection URL.');
+  }
+
+  if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
+    throw new Error(`Unsupported PostgreSQL URL protocol "${parsed.protocol}".`);
+  }
+
+  // pg-connection-string allows `?host=...` to override URL.hostname and connect to a different host.
+  if (getQueryParamValuesCaseInsensitive(parsed.searchParams, 'host').length > 0) {
+    throw new Error('PostgreSQL connection URLs must not specify a "host" query override.');
+  }
+
+  // uselibpqcompat downgrades sslmode=require semantics inside pg-connection-string.
+  if (getQueryParamValuesCaseInsensitive(parsed.searchParams, 'uselibpqcompat').length > 0) {
+    throw new Error('PostgreSQL connection URLs must not specify "uselibpqcompat".');
+  }
+
+  return parsed;
+}
+
 export function isLocalConnectionString(connectionString: string): boolean {
   try {
-    const parsed = new URL(connectionString);
+    const parsed = parseValidatedPgUrl(connectionString);
     return isLocalDbHost(parsed.hostname);
   } catch {
     return false;
@@ -58,15 +103,20 @@ export function resolvePgSsl(
   connectionString: string,
   sslMode: DatabaseSslMode = 'auto',
 ): PoolConfig['ssl'] {
-  let parsed: URL | null = null;
-  try {
-    parsed = new URL(connectionString);
-  } catch {
-    parsed = null;
-  }
+  const parsed = parseValidatedPgUrl(connectionString);
+  const isLocal = isLocalDbHost(parsed.hostname);
 
-  const isLocal = parsed !== null && isLocalDbHost(parsed.hostname);
-  const urlSslMode = parsed?.searchParams.get('sslmode')?.trim().toLowerCase() ?? null;
+  const sslModes = getQueryParamValuesCaseInsensitive(parsed.searchParams, 'sslmode');
+  if (sslModes.length > 1) {
+    throw new Error('PostgreSQL connection URL must not contain duplicate "sslmode" parameters.');
+  }
+  const urlSslMode = sslModes[0] ?? null;
+
+  const sslFlags = getQueryParamValuesCaseInsensitive(parsed.searchParams, 'ssl');
+  if (sslFlags.length > 1) {
+    throw new Error('PostgreSQL connection URL must not contain duplicate "ssl" parameters.');
+  }
+  const urlSslFlag = sslFlags[0] ?? null;
 
   if (!isLocal) {
     if (sslMode === 'disable' || sslMode === 'no-verify') {
@@ -74,15 +124,20 @@ export function resolvePgSsl(
         `Insecure DATABASE_SSL="${sslMode}" is forbidden for non-local PostgreSQL hosts.`,
       );
     }
-    if (urlSslMode !== null && INSECURE_URL_SSL_MODES.has(urlSslMode)) {
+    if (urlSslMode !== null && !ALLOWED_REMOTE_URL_SSL_MODES.has(urlSslMode)) {
       throw new Error(
-        `Insecure PostgreSQL URL sslmode="${urlSslMode}" is forbidden for non-local hosts.`,
+        `Insecure or unsupported PostgreSQL URL sslmode="${urlSslMode}" is forbidden for non-local hosts.`,
+      );
+    }
+    if (urlSslFlag !== null && INSECURE_SSL_FLAG_VALUES.has(urlSslFlag)) {
+      throw new Error(
+        `Insecure PostgreSQL URL ssl="${urlSslFlag}" is forbidden for non-local hosts.`,
       );
     }
     return { rejectUnauthorized: true };
   }
 
-  // Local Postgres host: allow explicit opt-in/out; default auto disables TLS
+  // Local Postgres host: explicit DATABASE_SSL overrides URL params cleanly
   if (sslMode === 'disable') return false;
   if (sslMode === 'no-verify') return { rejectUnauthorized: false };
   if (sslMode === 'require') return { rejectUnauthorized: true };
@@ -98,25 +153,30 @@ export function normalizeConnectionString(
   connectionString: string,
   sslMode: DatabaseSslMode = 'auto',
 ): string {
-  if (sslMode === 'disable' || sslMode === 'no-verify') return connectionString;
-  try {
-    const parsed = new URL(connectionString);
-    if (!isLocalDbHost(parsed.hostname)) {
-      const urlSslMode = parsed.searchParams.get('sslmode')?.trim().toLowerCase() ?? null;
-      if (
-        urlSslMode === null ||
-        urlSslMode.length === 0 ||
-        UPGRADEABLE_REMOTE_URL_SSL_MODES.has(urlSslMode)
-      ) {
-        // Explicit verify-full matches pg v9 semantics and enforces full TLS cert verification on Neon
-        parsed.searchParams.set('sslmode', 'verify-full');
-        return parsed.toString();
-      }
-    }
-  } catch {
-    // Leave untouched if non-URL format
+  // Validate first so malformed or unsafe URLs never bypass normalization
+  const resolvedSsl = resolvePgSsl(connectionString, sslMode);
+  const parsed = parseValidatedPgUrl(connectionString);
+  const isLocal = isLocalDbHost(parsed.hostname);
+
+  // pg-connection-string query params overwrite PoolConfig.ssl via Object.assign,
+  // so normalize ssl/sslmode directly on the URL to match resolvedSsl exactly.
+  deleteQueryParamsCaseInsensitive(parsed.searchParams, 'ssl');
+  deleteQueryParamsCaseInsensitive(parsed.searchParams, 'sslmode');
+
+  if (!isLocal) {
+    parsed.searchParams.set('sslmode', 'verify-full');
+    return parsed.toString();
   }
-  return connectionString;
+
+  if (resolvedSsl === false) {
+    parsed.searchParams.set('sslmode', 'disable');
+  } else if (typeof resolvedSsl === 'object' && resolvedSsl.rejectUnauthorized === false) {
+    parsed.searchParams.set('sslmode', 'no-verify');
+  } else {
+    parsed.searchParams.set('sslmode', 'verify-full');
+  }
+
+  return parsed.toString();
 }
 
 export function createDatabase(options: CreateDatabaseOptions): DatabaseHandle {

@@ -67,6 +67,39 @@ describe('db/client helpers', () => {
       }
     });
 
+    it('rejects pg-connection-string query parameter TLS/host bypasses', () => {
+      // Duplicate sslmode (case-insensitive)
+      expect(() =>
+        resolvePgSsl(`${NEON_URL_NO_SSLMODE}?sslmode=verify-full&sslmode=disable`, 'auto'),
+      ).toThrow(/duplicate "sslmode"/i);
+      expect(() =>
+        resolvePgSsl(`${NEON_URL_NO_SSLMODE}?SSLMODE=verify-full&sslmode=no-verify`, 'auto'),
+      ).toThrow(/duplicate "sslmode"/i);
+
+      // Duplicate ssl flag and insecure ssl flag values on remote hosts
+      expect(() => resolvePgSsl(`${NEON_URL_NO_SSLMODE}?ssl=1&ssl=0`, 'auto')).toThrow(
+        /duplicate "ssl"/i,
+      );
+      for (const badSsl of ['0', 'false', 'no', 'off', 'no-verify', 'disable']) {
+        expect(() => resolvePgSsl(`${NEON_URL_NO_SSLMODE}?ssl=${badSsl}`, 'auto')).toThrow(
+          new RegExp(`ssl="${badSsl}"`),
+        );
+      }
+
+      // ?host= override sneaking a remote host into a localhost URL
+      expect(() =>
+        resolvePgSsl(`${LOCAL_URL}?host=ep-cool-rain-12345.us-east-1.aws.neon.tech`, 'auto'),
+      ).toThrow(/"host" query override/);
+      expect(
+        isLocalConnectionString(`${LOCAL_URL}?host=ep-cool-rain-12345.us-east-1.aws.neon.tech`),
+      ).toBe(false);
+
+      // ?uselibpqcompat= downgrade
+      expect(() => resolvePgSsl(`${NEON_URL_REQUIRE}&uselibpqcompat=true`, 'auto')).toThrow(
+        /uselibpqcompat/,
+      );
+    });
+
     it('handles local host SSL modes flexibly', () => {
       expect(resolvePgSsl(LOCAL_URL, 'auto')).toBe(false);
       expect(resolvePgSsl(LOCAL_IPV6_URL, 'auto')).toBe(false);
@@ -95,9 +128,27 @@ describe('db/client helpers', () => {
       expect(normalizeConnectionString(alreadyFull, 'auto')).toBe(alreadyFull);
     });
 
-    it('leaves local URLs untouched', () => {
-      expect(normalizeConnectionString(LOCAL_URL, 'auto')).toBe(LOCAL_URL);
-      expect(normalizeConnectionString(LOCAL_IPV6_URL, 'auto')).toBe(LOCAL_IPV6_URL);
+    it('normalizes local URLs with explicit sslmode matching resolvedSsl and strips ssl params', () => {
+      expect(
+        new URL(normalizeConnectionString(LOCAL_URL, 'auto')).searchParams.get('sslmode'),
+      ).toBe('disable');
+      expect(
+        new URL(normalizeConnectionString(LOCAL_IPV6_URL, 'auto')).searchParams.get('sslmode'),
+      ).toBe('disable');
+
+      const upgraded = new URL(
+        normalizeConnectionString(`${LOCAL_URL}?sslmode=disable&ssl=0`, 'require'),
+      );
+      expect(upgraded.searchParams.get('sslmode')).toBe('verify-full');
+      expect(upgraded.searchParams.get('ssl')).toBeNull();
+
+      const disabled = new URL(
+        normalizeConnectionString(`${LOCAL_URL}?sslmode=require`, 'disable'),
+      );
+      expect(disabled.searchParams.get('sslmode')).toBe('disable');
+
+      const noVerify = new URL(normalizeConnectionString(LOCAL_URL, 'no-verify'));
+      expect(noVerify.searchParams.get('sslmode')).toBe('no-verify');
     });
   });
 });
