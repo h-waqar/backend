@@ -2,7 +2,7 @@
   "name": "@h-waqar/backend",
   "version": "1.0.0",
   "private": true,
-  "description": "Multi-tenant Lead Capture API backend organized by niches and tenants (Fastify v5, Drizzle ORM, Neon Postgres, Heroku).",
+  "description": "Small multi-site backend for client and demo websites (Fastify v5, Drizzle ORM, Neon Postgres, Heroku).",
   "type": "module",
   "engines": {
     "node": "24.x"
@@ -16,12 +16,10 @@
     "format": "prettier --write \"src/**/*.ts\" \"tests/**/*.ts\"",
     "format:check": "prettier --check \"src/**/*.ts\" \"tests/**/*.ts\"",
     "test": "vitest run",
-    "test:unit": "vitest run tests/niches",
-    "test:integration": "vitest run tests/integration",
+    "test:unit": "vitest run tests/unit",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx src/db/migrate.ts",
-    "db:seed": "tsx src/db/seed.ts",
-    "release": "node dist/db/migrate.js && node dist/db/seed.js"
+    "release": "node dist/db/migrate.js"
   },
   "dependencies": {
     "@fastify/cors": "^11.4.3",
