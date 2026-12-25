@@ -365,6 +365,25 @@ describe('serializeSafeError & Pino integration', () => {
     expect(JSON.stringify(serializedTampered)).not.toContain(piiEmail);
     expect(JSON.stringify(serializedTampered)).not.toContain(piiPhone);
 
+    // Fail closed if non-frame or PII-bearing lines appear in stack remainder (e.g. truncated message or appended lines)
+    const mutatedRemainder = new DrizzleQueryError(
+      'insert into "submissions" ("notes") values ($1)',
+      ['clean'],
+      new Error('boom'),
+    );
+    mutatedRemainder.stack = `${mutatedRemainder.stack}\n    at leak (secret@example.test:1:1)`;
+    const serializedMutated = serializeSafeError(mutatedRemainder);
+    expect(serializedMutated.stack).toBeUndefined();
+    expect(JSON.stringify(serializedMutated)).not.toContain('secret@example.test');
+
+    // Fail closed for empty-message errors whose first stack line still carries a ": <message>" payload
+    const emptyMsgWithHeader = Object.assign(new Error(''), {
+      stack: `Error: leaked ${piiEmail}\n    at doWork (/app/src/work.ts:10:5)`,
+    });
+    const serializedEmptyMsg = serializeSafeError(emptyMsgWithHeader);
+    expect(serializedEmptyMsg.stack).toBeUndefined();
+    expect(JSON.stringify(serializedEmptyMsg)).not.toContain(piiEmail);
+
     // Public 1-arg signature works cleanly as an Array.prototype.map callback
     const mapped = [new Error('first'), new Error('second')].map(serializeSafeError);
     expect(mapped).toHaveLength(2);

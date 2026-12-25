@@ -7,7 +7,11 @@ const MAX_ERROR_DEPTH = 5;
 const MAX_AGGREGATE_ERRORS = 5;
 const PARAMS_SUFFIX_PATTERN = /\r?\nparams:[\s\S]*$/i;
 const FAILED_QUERY_PREFIX_PATTERN = /^Failed query:/i;
-const V8_STACK_FRAME_PATTERN = /^ {4}at\s/;
+const V8_FRAME_LOCATION =
+  '(?:native|<anonymous>|index \\d+|(?:file:\\/\\/|node:|\\/|[A-Za-z]:\\\\)[^\\s()\\r\\n]+:\\d+:\\d+)';
+const V8_STACK_FRAME_PATTERN = new RegExp(
+  `^ {4}at (?:${V8_FRAME_LOCATION}|(?:async )?(?:new )?[A-Za-z0-9_$.<>\\[\\] ]+ \\(${V8_FRAME_LOCATION}\\))$`,
+);
 
 type FastifyErrorSerializer = NonNullable<NonNullable<FastifyLoggerOptions['serializers']>['err']>;
 
@@ -107,17 +111,27 @@ function stripLeadingMessageHeader(
   return null;
 }
 
-function extractTrailingV8Frames(text: string): string[] {
-  const lines = text.split(/\r?\n/);
+function extractValidatedV8Frames(remainder: string): string[] | null {
+  const withoutLeadingEol = remainder.startsWith('\r\n')
+    ? remainder.slice(2)
+    : remainder.startsWith('\n')
+      ? remainder.slice(1)
+      : remainder;
+
+  const lines = withoutLeadingEol.split(/\r?\n/);
   let end = lines.length;
   while (end > 0 && lines[end - 1] === '') {
     end -= 1;
   }
-  let start = end;
-  while (start > 0 && V8_STACK_FRAME_PATTERN.test(lines[start - 1]!)) {
-    start -= 1;
+  const candidateLines = lines.slice(0, end);
+  if (candidateLines.length === 0) {
+    return null;
   }
-  return lines.slice(start, end);
+  // Fail closed if ANY line in the remainder is not a strictly formatted V8 frame
+  if (!candidateLines.every((line) => V8_STACK_FRAME_PATTERN.test(line))) {
+    return null;
+  }
+  return candidateLines;
 }
 
 function sanitizeStack(
@@ -148,11 +162,18 @@ function sanitizeStack(
       return undefined;
     }
     const firstNewlineIdx = rawStack.indexOf('\n');
+    const firstLine = (
+      firstNewlineIdx === -1 ? rawStack : rawStack.slice(0, firstNewlineIdx)
+    ).replace(/\r$/, '');
+    if (firstLine !== '' && firstLine !== nameText && firstLine !== type && firstLine !== 'Error') {
+      // Fail closed if line 0 carries an unexpected ": <message>" payload
+      return undefined;
+    }
     remainder = firstNewlineIdx === -1 ? '' : rawStack.slice(firstNewlineIdx + 1);
   }
 
-  const frameLines = extractTrailingV8Frames(remainder);
-  if (frameLines.length === 0) {
+  const frameLines = extractValidatedV8Frames(remainder);
+  if (frameLines === null || frameLines.length === 0) {
     return undefined;
   }
   const header = safeMessage.length > 0 ? `${type}: ${safeMessage}` : type;
