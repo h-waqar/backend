@@ -13,6 +13,13 @@ const DEV_IP_HASH_SALT_FALLBACK = 'dev-only-ip-hash-salt-do-not-use-prod';
 const LEGACY_V1_HEX_PLACEHOLDER =
   '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
+// Published Cloudflare Turnstile testing secret keys (never permitted outside local dev/test)
+const CLOUDFLARE_TURNSTILE_TEST_SECRETS = [
+  '1x0000000000000000000000000000000AA',
+  '2x0000000000000000000000000000000AA',
+  '3x0000000000000000000000000000000AA',
+] as const;
+
 export const PUBLISHED_PLACEHOLDER_SECRETS: ReadonlySet<string> = new Set(
   [
     // Current local dev/test fallback constants
@@ -21,14 +28,20 @@ export const PUBLISHED_PLACEHOLDER_SECRETS: ReadonlySet<string> = new Set(
     DEV_IP_HASH_SALT_FALLBACK,
     // Legacy v1 hex placeholder constant
     LEGACY_V1_HEX_PLACEHOLDER,
+    // Cloudflare Turnstile published testing secret keys
+    ...CLOUDFLARE_TURNSTILE_TEST_SECRETS,
     // Current & legacy .env.example placeholder values
     'dev-admin-key-change-me-in-production-32chars',
     'dev-health-ready-token-change-me-in-production-32chars',
     'dev-ip-hash-salt-change-me-in-production',
+    're_dev_placeholder_change_me_1234567890',
+    'dev-turnstile-secret-change-me-1234567890',
     // CI dummy tokens
     'ci-test-admin-api-key-0123456789abcdef',
     'ci-test-health-ready-token-0123456789abcdef',
     'ci-test-ip-hash-salt-0123456789',
+    'ci-test-resend-api-key-0123456789abcdef',
+    'ci-test-turnstile-secret-0123456789abcdef',
   ].map((secret) => secret.toLowerCase()),
 );
 
@@ -38,6 +51,10 @@ const PLACEHOLDER_PREFIX_PATTERN = /^(dev|test|ci|local|dummy|sample|default)[-_
 const MIN_SECRET_DISTINCT_CHARS = 10;
 const IANA_TIMEZONE_SHAPE = /^[A-Z][A-Za-z_]+(\/[A-Za-z0-9_+.-]+){1,2}$/;
 const IPV4_LITERAL_PATTERN = /^\d+(\.\d+){3}$/;
+const SINGLE_EMAIL_PATTERN = /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
+const UNSAFE_FROM_NAME_PATTERN = /[<>"]/;
 const CANONICAL_IANA_MODERN_ALIASES: ReadonlySet<string> = new Set([
   'Etc/UTC',
   'America/Argentina/Buenos_Aires',
@@ -119,6 +136,43 @@ const rawEnvSchema = z.object({
   ADMIN_API_KEY: z.string().optional(),
   HEALTH_READY_TOKEN: z.string().optional(),
   IP_HASH_SALT: z.string().optional(),
+  RESEND_API_KEY: z.string().optional(),
+  RESEND_FROM_EMAIL: z.string().optional(),
+  RESEND_FROM_NAME: z.preprocess(
+    optionalBlankToUndefined,
+    z
+      .string()
+      .trim()
+      .min(1)
+      .max(100)
+      .refine(
+        (v) => !CONTROL_CHAR_PATTERN.test(v) && !UNSAFE_FROM_NAME_PATTERN.test(v),
+        'Must not contain control characters, quotes, or angle brackets.',
+      )
+      .default('Site Notifications'),
+  ),
+  TURNSTILE_SECRET_KEY: z.string().optional(),
+  TURNSTILE_EXPECTED_ACTION: z.preprocess(
+    optionalBlankToUndefined,
+    z
+      .string()
+      .trim()
+      .regex(
+        /^[A-Za-z0-9_-]{1,32}$/,
+        'Must be 1-32 alphanumeric, underscore, or hyphen characters.',
+      )
+      .default('form_submit'),
+  ),
+  // Global rolling-24h cap for demo emails (strictly below Resend Free's 100/day ceiling so live mail keeps headroom).
+  DEMO_EMAIL_GLOBAL_DAILY_LIMIT: z.preprocess(
+    optionalBlankToUndefined,
+    z.coerce.number().int().min(1).max(90).default(25),
+  ),
+  // Sliding-window payload fingerprint dedup window (0 disables sliding-window fallback).
+  SUBMISSION_DEDUP_WINDOW_MS: z.preprocess(
+    optionalBlankToUndefined,
+    z.coerce.number().int().min(0).max(3_600_000).default(300_000),
+  ),
   // Hard environment kill switch: ONLY Heroku Production (NODE_ENV=production & APP_ENV=production) may set true.
   ALLOW_LIVE_DELIVERY: booleanFlagSchema,
   TRUST_PROXY_HOPS: z.preprocess(
@@ -154,6 +208,13 @@ export interface AppEnv {
   adminApiKey: string;
   healthReadyToken: string;
   ipHashSalt: string;
+  resendApiKey: string | null;
+  resendFromEmail: string;
+  resendFromName: string;
+  turnstileSecretKey: string | null;
+  turnstileExpectedAction: string;
+  demoEmailGlobalDailyLimit: number;
+  submissionDedupWindowMs: number;
   allowLiveDelivery: boolean;
   trustProxyHops: number;
   extraAllowedOrigins: string[];
@@ -213,6 +274,28 @@ export function isValidIanaTimeZone(value: string): boolean {
   }
 }
 
+/**
+ * Normalizes and validates a single email address, rejecting control characters,
+ * commas, consecutive dots, or multi-address strings (matching Postgres CHECK constraints).
+ */
+export function normalizeSingleEmail(raw: string): string | null {
+  if (typeof raw !== 'string') return null;
+  if (CONTROL_CHAR_PATTERN.test(raw)) return null;
+  const normalized = raw.trim().toLowerCase();
+  if (
+    normalized.length === 0 ||
+    normalized.length > 254 ||
+    normalized.includes('..') ||
+    !SINGLE_EMAIL_PATTERN.test(normalized)
+  ) {
+    return null;
+  }
+  if (!z.email().safeParse(normalized).success) {
+    return null;
+  }
+  return normalized;
+}
+
 export function normalizeOrigin(raw: string, options: { allowHttp?: boolean } = {}): string | null {
   try {
     const parsed = new URL(raw.trim());
@@ -244,6 +327,36 @@ export function normalizeHostname(raw: string): string | null {
     return null;
   }
   return candidate;
+}
+
+/**
+ * Strict validator for persisted `site_origins.origin` rows: lowercase `https://<fqdn>`
+ * with no port, credentials, query, fragment, path, or IPv4 literal.
+ */
+export function normalizeSiteOrigin(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > 261) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (
+    parsed.protocol !== 'https:' ||
+    parsed.port !== '' ||
+    parsed.username !== '' ||
+    parsed.password !== '' ||
+    parsed.search !== '' ||
+    parsed.hash !== '' ||
+    (parsed.pathname !== '' && parsed.pathname !== '/')
+  ) {
+    return null;
+  }
+  const hostname = normalizeHostname(parsed.hostname);
+  if (!hostname) return null;
+  const origin = `https://${hostname}`;
+  return origin.length <= 261 ? origin : null;
 }
 
 function parseOriginList(envName: string, raw: string, allowHttp: boolean): string[] {
@@ -359,12 +472,30 @@ export function parseEnv(source: NodeJS.ProcessEnv): AppEnv {
   let adminApiKey = raw.ADMIN_API_KEY?.trim() ?? '';
   let healthReadyToken = raw.HEALTH_READY_TOKEN?.trim() ?? '';
   let ipHashSalt = raw.IP_HASH_SALT?.trim() ?? '';
+  const rawResendApiKey = raw.RESEND_API_KEY?.trim() ?? '';
+  const rawTurnstileSecretKey = raw.TURNSTILE_SECRET_KEY?.trim() ?? '';
+  const rawResendFromEmail = raw.RESEND_FROM_EMAIL?.trim() ?? '';
+
+  const resendApiKey: string | null = rawResendApiKey.length > 0 ? rawResendApiKey : null;
+  const turnstileSecretKey: string | null =
+    rawTurnstileSecretKey.length > 0 ? rawTurnstileSecretKey : null;
+  let resendFromEmail: string;
 
   // Refuse dev/placeholder/weak/reused secrets outside local dev/test OR whenever targeting any remote database
   if (!isLocalDevOrTest || hasRemoteDb) {
     assertStrongSecret('ADMIN_API_KEY', adminApiKey, 32);
     assertStrongSecret('HEALTH_READY_TOKEN', healthReadyToken, 32);
     assertStrongSecret('IP_HASH_SALT', ipHashSalt, 16);
+    assertStrongSecret('RESEND_API_KEY', rawResendApiKey, 16);
+    assertStrongSecret('TURNSTILE_SECRET_KEY', rawTurnstileSecretKey, 16);
+
+    const normalizedFrom = normalizeSingleEmail(rawResendFromEmail);
+    if (!normalizedFrom) {
+      throw new Error(
+        'RESEND_FROM_EMAIL must be a valid single email address outside local development/test.',
+      );
+    }
+    resendFromEmail = normalizedFrom;
 
     if (healthReadyToken === adminApiKey) {
       throw new Error(
@@ -376,6 +507,23 @@ export function parseEnv(source: NodeJS.ProcessEnv): AppEnv {
       throw new Error(
         'IP_HASH_SALT must be distinct from ADMIN_API_KEY and HEALTH_READY_TOKEN outside local development/test.',
       );
+    }
+
+    const secretPairs: ReadonlyArray<[string, string]> = [
+      ['ADMIN_API_KEY', adminApiKey],
+      ['HEALTH_READY_TOKEN', healthReadyToken],
+      ['IP_HASH_SALT', ipHashSalt],
+      ['RESEND_API_KEY', rawResendApiKey],
+      ['TURNSTILE_SECRET_KEY', rawTurnstileSecretKey],
+    ];
+    for (let i = 0; i < secretPairs.length; i += 1) {
+      for (let j = i + 1; j < secretPairs.length; j += 1) {
+        if (secretPairs[i]![1] === secretPairs[j]![1]) {
+          throw new Error(
+            `${secretPairs[j]![0]} must be distinct from ${secretPairs[i]![0]} outside local development/test.`,
+          );
+        }
+      }
     }
   } else {
     if (adminApiKey.length === 0) {
@@ -389,6 +537,15 @@ export function parseEnv(source: NodeJS.ProcessEnv): AppEnv {
     if (ipHashSalt.length === 0) {
       ipHashSalt = DEV_IP_HASH_SALT_FALLBACK;
       usedDevSecretFallback = true;
+    }
+    if (rawResendFromEmail.length === 0) {
+      resendFromEmail = 'notifications@example.test';
+    } else {
+      const normalizedFrom = normalizeSingleEmail(rawResendFromEmail);
+      if (!normalizedFrom) {
+        throw new Error('Invalid RESEND_FROM_EMAIL address.');
+      }
+      resendFromEmail = normalizedFrom;
     }
   }
 
@@ -421,6 +578,13 @@ export function parseEnv(source: NodeJS.ProcessEnv): AppEnv {
     adminApiKey,
     healthReadyToken,
     ipHashSalt,
+    resendApiKey,
+    resendFromEmail,
+    resendFromName: raw.RESEND_FROM_NAME,
+    turnstileSecretKey,
+    turnstileExpectedAction: raw.TURNSTILE_EXPECTED_ACTION,
+    demoEmailGlobalDailyLimit: raw.DEMO_EMAIL_GLOBAL_DAILY_LIMIT,
+    submissionDedupWindowMs: raw.SUBMISSION_DEDUP_WINDOW_MS,
     allowLiveDelivery: raw.ALLOW_LIVE_DELIVERY,
     trustProxyHops: raw.TRUST_PROXY_HOPS,
     extraAllowedOrigins,

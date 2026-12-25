@@ -19,6 +19,7 @@
     "test:unit": "vitest run tests/unit",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx src/db/migrate.ts",
+    "db:seed": "tsx src/db/seed.ts",
     "release": "node dist/db/migrate.js"
   },
   "dependencies": {
@@ -26,7 +27,6 @@
     "@fastify/helmet": "^13.2.1",
     "@fastify/rate-limit": "^11.3.0",
     "@neon/config": "^1.18.1",
-    "@neon/env": "^2.1.30",
     "dotenv": "^16.4.7",
     "drizzle-orm": "^0.45.4",
     "fastify": "^5.12.10",

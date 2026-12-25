@@ -32,6 +32,9 @@ jobs:
       ADMIN_API_KEY: ci-test-admin-api-key-0123456789abcdef
       HEALTH_READY_TOKEN: ci-test-health-ready-token-0123456789abcdef
       IP_HASH_SALT: ci-test-ip-hash-salt-0123456789
+      RESEND_API_KEY: ci-test-resend-api-key-0123456789abcdef
+      RESEND_FROM_EMAIL: notifications@example.test
+      TURNSTILE_SECRET_KEY: ci-test-turnstile-secret-0123456789abcdef
       ALLOW_LIVE_DELIVERY: "false"
 
     steps:
