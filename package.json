@@ -19,6 +19,7 @@
     "test:unit": "vitest run tests/unit",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx src/db/migrate.ts",
+    "db:seed": "tsx src/db/seed.ts",
     "release": "node dist/db/migrate.js"
   },
   "dependencies": {

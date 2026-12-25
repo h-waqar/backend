@@ -2,17 +2,50 @@ import helmet from '@fastify/helmet';
 import rateLimit from '@fastify/rate-limit';
 import Fastify, { type FastifyError, type FastifyInstance, type FastifyReply } from 'fastify';
 import type { AppDatabase } from './db/client.js';
+import { createOriginRegistry, type OriginRegistry } from './lib/cors.js';
 import type { AppEnv } from './lib/env.js';
 import { buildLoggerOptions } from './lib/logger.js';
+import { registerAdminPlugin } from './modules/admin/index.js';
+import {
+  createOutboxWorker,
+  createResendClient,
+  createTurnstileVerifier,
+  registerFormsRoutes,
+  type OutboxWorker,
+  type ResendClient,
+  type TurnstileVerifier,
+} from './modules/forms/index.js';
 import { registerHealthRoutes } from './routes/health.js';
+
+export type MinimalHealthDatabase = Pick<AppDatabase, 'execute'>;
 
 export interface BuildAppOptions {
   env: AppEnv;
-  db: Pick<AppDatabase, 'execute'>;
+  db: AppDatabase | MinimalHealthDatabase;
+  originRegistry?: OriginRegistry;
+  turnstile?: TurnstileVerifier;
+  resend?: ResendClient;
+  outboxWorker?: OutboxWorker;
+  enableV1Routes?: boolean;
+  now?: () => Date;
+  generateReferenceIdFn?: (prefix: string, now?: Date) => string;
 }
 
 export interface AppContext {
   app: FastifyInstance;
+  outboxWorker: OutboxWorker | null;
+  originRegistry: OriginRegistry | null;
+}
+
+function isFullDatabase(db: AppDatabase | MinimalHealthDatabase): db is AppDatabase {
+  const candidate = db as Partial<AppDatabase>;
+  return (
+    typeof candidate.select === 'function' &&
+    typeof candidate.insert === 'function' &&
+    typeof candidate.update === 'function' &&
+    typeof candidate.delete === 'function' &&
+    typeof candidate.transaction === 'function'
+  );
 }
 
 export async function buildApp(options: BuildAppOptions): Promise<AppContext> {
@@ -140,8 +173,55 @@ export async function buildApp(options: BuildAppOptions): Promise<AppContext> {
   // so GET /health stays fast, public, DB-free, and unaffected by CORS allowlist lookups.
   registerHealthRoutes(app, { db, env });
 
-  // Step 2 will mount `/v1` modules (starting with `src/modules/forms/`) inside an
-  // encapsulated Fastify child plugin where `@fastify/cors` is scoped strictly to `/v1/*`.
+  const shouldMountV1 = options.enableV1Routes ?? isFullDatabase(db);
+  if (!shouldMountV1) {
+    return { app, outboxWorker: null, originRegistry: null };
+  }
 
-  return { app };
+  if (!isFullDatabase(db)) {
+    throw new Error('Full AppDatabase instance is required when v1 routes are enabled.');
+  }
+
+  const originRegistry = options.originRegistry ?? createOriginRegistry({ db, env });
+  const turnstile =
+    options.turnstile ??
+    createTurnstileVerifier({
+      secretKey: env.turnstileSecretKey,
+      now: options.now,
+    });
+  const resend =
+    options.resend ??
+    createResendClient({
+      apiKey: env.resendApiKey,
+    });
+  const outboxWorker =
+    options.outboxWorker ??
+    createOutboxWorker({
+      db,
+      env,
+      resend,
+      logger: app.log,
+      now: options.now,
+    });
+
+  await registerFormsRoutes(app, {
+    db,
+    env,
+    originRegistry,
+    turnstile,
+    outboxWorker,
+    now: options.now,
+    generateReferenceIdFn: options.generateReferenceIdFn,
+  });
+
+  await registerAdminPlugin(app, {
+    db,
+    env,
+    originRegistry,
+    onOutboxRetry: () => {
+      outboxWorker.nudge();
+    },
+  });
+
+  return { app, outboxWorker, originRegistry };
 }
