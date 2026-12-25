@@ -1,104 +1,90 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# `h-waqar/backend` — Multi-Tenant Lead Capture API
+# `h-waqar/backend` — Multi-Site Client & Demo Backend
 
-Production multi-tenant Lead Capture API built with **Fastify v5**, **TypeScript (Node 24 LTS)**, **Drizzle ORM**, **Zod v4**, and **External Neon Postgres**, deployed on **Heroku** (`Basic` always-on prod dyno + `Eco` staging pool).
+Small multi-site backend built with **Fastify v5**, **TypeScript ESM (Node 24 LTS)**, **Drizzle ORM**, **Zod v4**, and **Neon Postgres 18**, deployed on **Heroku**.
 
-Organized by **niches and tenants** (`src/niches/<niche>/tenants/<tenant>.ts`) to power live Astro `v3` car detailing sites today and onboard future freelance verticals without duplicating platform code.
+Designed to power client and demo websites (**forms** first; **calculators** and **bookings** later only when backend state is required). Not a lead-capture or sales CRM.
 
----
-
-## Verified Tenants (`car-detailing` Niche)
-
-| `siteSlug` | Business | Allowed Origin | Reference Prefix | Default Mode |
-| --- | --- | --- | --- | --- |
-| `apex` | Apex Ceramic Studio | `https://demo.v3.cardetailing.hwaqar.me` | `APX-YYYY-XXXX` | `sandbox` |
-| `gwerkz` | G-WERKZ DETAIL | `https://g-werkz.v3.cardetailing.hwaqar.me` | `GW-YYYY-XXXX` | `sandbox` |
-| `detail-doctor` | Detail Doctor | `https://detail-doctor.v3.cardetailing.hwaqar.me` | `DD-YYYY-XXXX` | `sandbox` |
-| `dgn` | DGN Garage | `https://dgn-garage.v3.cardetailing.hwaqar.me` | `DGN-YYYY-XXXX` | `sandbox` |
+- **Current Status — Step 1 (Foundation) Complete:** 5-table `text` + `CHECK` schema, initial PG 18 migration, TLS-hardened DB client, strict secret/env validation, `/health` & `/health/ready`, Docker Compose Postgres 18, and GitHub Actions CI.
+- **Next — Step 2:** `src/modules/forms/`, zero-idle Resend transactional outbox worker, Cloudflare Turnstile verification, and minimal admin routes (see [docs/architecture-plan.md](docs/architecture-plan.md) and [docs/step-2-test-checklist.md](docs/step-2-test-checklist.md)).
+- **Legacy Archive:** The previous Discord-only Car-Detailing Lead Capture API is preserved intact at git tag `archive/lead-capture-v1`.
 
 ---
 
-## Local Development
+## Database Schema (5 Tables, `text` + `CHECK`, Zero PG Enums)
 
-### Option 1: Neon Branch-First Dev Flow (Recommended)
-```bash
-npm install
-neon checkout dev --create      # creates an isolated 7-day TTL Neon branch & pulls .env.local
-npm run db:migrate
-npm run db:seed
-npm run dev
-```
+Defined in [`src/db/schema.ts`](src/db/schema.ts) and [`drizzle/0000_dizzy_tana_nile.sql`](drizzle/0000_dizzy_tana_nile.sql):
 
-### Option 2: Local Docker Compose Postgres
+| Table | Purpose & Key Constraints |
+| --- | --- |
+| `sites` | Site registry (`slug`, `name`, `mode`: `demo \| live \| disabled`, required IANA `timezone` with no default, unique `reference_prefix`, `notification_email`, `enabled_modules`, `demo_email_daily_limit` 1–100, `live_enabled_at`). `mode = 'live'` requires `notification_email` and `live_enabled_at`. |
+| `site_origins` | 1:1 globally unique lowercase `https://` origin-to-site binding (`ON DELETE RESTRICT`). |
+| `test_recipients` | Per-site allowlist of approved demo email recipients (`site_id`, lowercase `email`, optional `label`, `expires_at`, `revoked_at`). |
+| `submissions` | Form submissions (`site_id`, `form_type`, unique bare `reference_id`, immutable `mode_at_capture` `demo \| live`, customer fields, `payload` JSONB, `idempotency_key`, SHA-256 `request_hash`, optional `payload_fingerprint`, `client_ip_hash`). |
+| `notification_outbox` | Transactional email outbox (`id` reused as Resend `Idempotency-Key`, `delivery_mode`, `test_recipient_id`, `recipient_email`, `provider = 'resend'`, `status`: `pending \| processing \| sent \| dead_letter \| cancelled`, retry & lease columns). Two 3-column composite FKs (`(site_id, submission_id, delivery_mode)` → `submissions` and `(site_id, test_recipient_id, recipient_email)` → `test_recipients`) enforce demo containment at the DB engine level. |
+
+---
+
+## API Endpoints (Step 1)
+
+| Method & Path | Auth | Behavior |
+| --- | --- | --- |
+| `GET /health` | Public | Liveness probe (`{ ok: true, status: "ok" }`, `Cache-Control: no-store`). Executes **zero** DB queries and bypasses CORS (mounted on the root Fastify instance) so uptime monitors and `Origin` headers never wake Neon or fail during DB outages. |
+| `GET /health/ready` | `Authorization: Bearer <HEALTH_READY_TOKEN>` | Authenticated readiness probe (`{ ok: true, status: "ready", db: "ok" }`, rate-limited 30/min, `Cache-Control: no-store`). Verifies Postgres connectivity and confirms all 5 required tables exist via `to_regclass`. |
+
+> Legacy `/healthz` and `/readyz` routes were intentionally removed and must not be re-added.
+
+### Error Contract & Reference IDs
+- Every `4xx`/`5xx` response returns:
+  ```json
+  { "ok": false, "message": "Human-readable error message." }
+  ```
+- Reference IDs are always bare (no leading `#`), e.g. `APX-2026-4K9M`.
+
+---
+
+## Local Development (Docker Compose Postgres 18)
+
 ```bash
 cp .env.example .env
 docker compose up -d
-npm install
+npm ci
 npm run db:migrate
-npm run db:seed
 npm run dev
 ```
 
----
-
-## API Endpoints
-
-### Public & Health
-- `GET /healthz` — Liveness probe (no DB call)
-- `GET /readyz` — Readiness probe (`SELECT 1` against Postgres)
-- `POST /v1/leads` — Universal lead capture endpoint (enforces niche boundary when called via niche host like `cardetailing-api.hwaqar.dev`)
-- `POST /v1/:niche/leads` — Explicit niche-scoped lead capture endpoint (e.g., `/v1/car-detailing/leads`)
-
-**Response Contract:**
-- Success (`201 Created`, or `200 OK` on 5-minute idempotent replay / silent honeypot drop):
-  ```json
-  { "ok": true, "referenceId": "GW-2026-7K4M" }
+- **Local Postgres 18 Volume Note:** `docker-compose.yml` uses `postgres:18` (`backend_dev` on port `5433`) with the PG 18 volume mount `pgdata:/var/lib/postgresql`. If you previously ran an older Postgres 16 container in this repo, recreate the local volume first:
+  ```bash
+  docker compose down -v && docker compose up -d
   ```
-- Error (`4xx` / `5xx`):
-  ```json
-  { "ok": false, "message": "Human-readable message" }
-  ```
+- **Safety Warning — Never Target Remote Neon Locally:** Both `src/lib/env.ts` and `src/db/migrate.ts` load `.env.local` before `.env`. If you have a `.env.local` pointing to a remote Neon branch, **never** run `npm run db:migrate` or `npm test` against it. Always run local migrations and tests strictly against local Docker Compose Postgres 18 (`postgresql://postgres:postgres@localhost:5433/backend_dev` with `DATABASE_SSL=auto` or `disable`).
 
-### Core Database Schema (5 Platform Tables + Leads Module)
-- **`niches`** (`slug` PK) — vertical catalog with code-synced metadata + ops `is_active` kill-switch
-- **`tenants`** (`id` PK, unique `slug`, FK `niche_slug`) — lifecycle (`demo | prospect | onboarding | active | paused | archived`), routing (`sandbox | live | disabled`), DB `CHECK` invariants, `clerk_org_id` (1:1 Clerk Org link), `enabled_modules`, `business_profile`
-- **`tenant_domains`** — verified HTTPS origins per tenant (feeds route-split CORS & Origin-to-tenant binding)
-- **`tenant_channels`** — write-only per-environment AES-256-GCM encrypted notification destinations (different `SECRETS_ENCRYPTION_KEY` in Prod vs. Staging + `ALLOW_LIVE_DELIVERY` kill switch so Neon branch clones can never alert live clients)
-- **`audit_logs`** — append-only mutation trail (`tenant.created`, `tenant.promoted_live`, `domain.verified`, `channel.created`, etc.)
-
-### Admin REST API (`Authorization: Bearer <ADMIN_API_KEY>`)
-- `GET /v1/admin/niches` & `PATCH /v1/admin/niches/:slug` — Inspect niches & toggle `isActive` / `config`
-- `GET /v1/admin/tenants` & `GET /v1/admin/tenants/:slug` — List or inspect tenant (`domains`, masked `channels`, `leadCount`)
-- `POST /v1/admin/tenants` — Create tenant dynamically (always starts in `demo`/`prospect` + `sandbox`)
-- `PATCH /v1/admin/tenants/:slug` — Update lifecycle, Clerk org link, profile, modules, or `sandbox`/`disabled` routing
-- `POST /v1/admin/tenants/:slug/promote-live` — Explicit live promotion requiring `{ reason }` + verified live channel
-- `DELETE /v1/admin/tenants/:slug` — Soft-archive tenant (`archived` + `disabled`, revokes live channels)
-- `POST /v1/admin/tenants/:slug/domains` & `PATCH .../domains/:domainId` — Register, verify, set primary, or revoke HTTPS origins
-- `POST /v1/admin/tenants/:slug/channels` & `PATCH .../channels/:channelId` — Register encrypted Discord webhooks, verify, toggle, or revoke
-- `GET /v1/admin/audit-logs` — Inspect mutation audit trail (`?siteSlug=&action=&limit=`)
-- `GET /v1/admin/leads`, `GET /v1/admin/leads/:idOrRef`, `PATCH /v1/admin/leads/:idOrRef`, `POST /v1/admin/leads/:idOrRef/replay-notifications` — Lead inspection, triage, and capture-mode-safe replay
-
----
-
-## Heroku Pipeline Deployment (Option A: `Basic` Prod + `Eco` Staging + Neon Free)
-
-- **Production (`hwaqar-api-prod`):** Heroku `Basic` dyno ($7/mo, always-on) + Neon `production` branch ($0) → `https://api.hwaqar.dev` (plus optional `https://cardetailing-api.hwaqar.dev`).
-- **Staging (`hwaqar-api-staging`):** Heroku `Eco` dyno pool ($5/mo, sleeps after 30m) + Neon `staging` branch ($0) → `https://staging-api.hwaqar.dev`.
-- **Total:** **$12 / $13** GitHub Student Developer Pack Heroku credit ($0 out of pocket).
-
-### Pipeline Flow
-1. Merge PR to `main` → GitHub Actions `CI/verify` runs and passes.
-2. Heroku auto-deploys `main` to **Staging** (`release:` runs `dist/db/migrate.js && dist/db/seed.js` over `DATABASE_URL_UNPOOLED`).
-3. Smoke-test Staging in `sandbox` mode, then promote the exact tested slug to **Production** (`heroku pipelines:promote -a hwaqar-api-staging` or Heroku Dashboard).
-
-### Remote Shell Access (From Any Laptop)
-Heroku dynos are ephemeral containers (no static SSH IP). Use the Heroku CLI with Heroku Exec enabled:
+### Verification Commands
 ```bash
-heroku ps:exec -a hwaqar-api-prod      # Interactive shell inside the running dyno
-heroku run bash -a hwaqar-api-prod     # One-off dyno with prod Config Vars
-heroku logs --tail -a hwaqar-api-prod  # Live Pino JSON logs
+npm run typecheck
+npm run lint
+npm run format:check
+npm run build
+npm run test:unit   # DB-free unit tests
+npm test            # full suite against local Postgres 18
 ```
 
-### DNS & TLS (Cloudflare DNS-Only Gray Cloud + Heroku ACM)
-Attach custom domains (`heroku domains:add api.hwaqar.dev -a hwaqar-api-prod`, `heroku domains:add staging-api.hwaqar.dev -a hwaqar-api-staging`), enable ACM (`heroku certs:auto:enable`), add the CNAME targets in Cloudflare as **DNS-only (Gray Cloud)**, and keep `TRUST_PROXY_HOPS=1`.
+---
+
+## Deployment (Heroku + External Neon Postgres 18)
+
+- **Procfile:**
+  - `release: npm run release` — runs `node dist/db/migrate.js` during Heroku's release phase before dynos swap in.
+  - `web: npm start` — starts `node dist/server.js`.
+- **Neon Connection URLs & TLS:**
+  - `DATABASE_URL` — Neon **pooled** (`-pooler`) URI for Fastify runtime queries.
+  - `DATABASE_URL_UNPOOLED` — Neon **direct** (non-pooled) URI for Drizzle migrations (`release` phase / `drizzle-kit`).
+  - All non-local Postgres connections enforce verified TLS (`rejectUnauthorized: true`, `sslmode=verify-full`); `DATABASE_SSL=disable`/`no-verify` and insecure URL `sslmode` values are rejected on startup.
+- **Required Production/Staging Secrets & Flags:**
+  - `ADMIN_API_KEY` — high-entropy Bearer key for admin endpoints (`>= 32` chars).
+  - `HEALTH_READY_TOKEN` — dedicated Bearer token for `GET /health/ready` (`>= 32` chars, distinct from `ADMIN_API_KEY`).
+  - `IP_HASH_SALT` — high-entropy salt for HMAC-SHA256 client IP hashing (`>= 16` chars).
+  - `ALLOW_LIVE_DELIVERY` — keep `false` on `development`, `test`, and `staging` (enforced forbidden when `APP_ENV=staging`); set `true` **only** in Heroku Production.
+  - Published/placeholder dev secrets, low-entropy secrets, `HEALTH_READY_TOKEN === ADMIN_API_KEY`, and `EXTRA_ALLOWED_ORIGINS` are rejected at startup outside local `development` and `test`.
+- **PII-Safe Branching:** Create Neon non-production branches with `--schema-only` so production submissions are never cloned into staging or dev.

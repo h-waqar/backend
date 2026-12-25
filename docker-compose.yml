@@ -1,18 +1,19 @@
 services:
   postgres:
-    image: postgres:16-alpine
-    container_name: backend-lead-api-postgres
+    image: postgres:18
+    container_name: backend-postgres
     restart: unless-stopped
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: lead_api
+      POSTGRES_DB: backend_dev
     ports:
       - "5433:5432"
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      # PostgreSQL 18 sets PGDATA to /var/lib/postgresql/18/docker and requires mounting /var/lib/postgresql
+      - pgdata:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d lead_api"]
+      test: ["CMD-SHELL", "pg_isready -U postgres -d backend_dev"]
       interval: 5s
       timeout: 5s
       retries: 10
