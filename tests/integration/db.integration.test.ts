@@ -105,6 +105,18 @@ describe.skipIf(!TEST_DATABASE_URL)(
       const siteBId = siteB!.id;
 
       try {
+        // Raw SQL UPDATE sites SET mode = 'live' without notification_email/live_enabled_at fails with PG 23514
+        let rawUpdatePgCode: string | undefined;
+        try {
+          await handle.pool.query('UPDATE public.sites SET mode = $1 WHERE id = $2', [
+            'live',
+            siteAId,
+          ]);
+        } catch (err) {
+          rawUpdatePgCode = (err as { code?: string }).code;
+        }
+        expect(rawUpdatePgCode).toBe('23514');
+
         // Live site without notificationEmail / liveEnabledAt must be rejected by DB CHECK
         await expect(
           handle.db.insert(sites).values({
