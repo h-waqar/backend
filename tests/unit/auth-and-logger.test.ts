@@ -294,7 +294,7 @@ describe('serializeSafeError & Pino integration', () => {
         body: { customerEmail: 'secret@example.com' },
         headers: { authorization: 'Bearer top-secret' },
         stack:
-          'Error: Query wrapper failed\nparams: secret@example.com\n    at doWork (/app/src/work.ts:10:5)',
+          'Error: Query wrapper failed\nparams: secret@example.com, +1-555-0100\n    at doWork (/app/src/work.ts:10:5)',
       },
     );
 
@@ -317,5 +317,58 @@ describe('serializeSafeError & Pino integration', () => {
     const serializedFrameless = serializeSafeError(framelessErr);
     expect(serializedFrameless.stack).toBeUndefined();
     expect('stack' in serializedFrameless).toBe(false);
+  });
+
+  it('never leaks multiline customer PII starting with indented "at " inside DrizzleQueryError params and fails closed on mismatched stacks', () => {
+    const piiEmail = 'multiline-secret@example.test';
+    const piiPhone = '555-0199-8877';
+    const multilineNote = [
+      'Please meet me tomorrow',
+      `  at ${piiPhone} or email ${piiEmail}`,
+      `    at fakeFrame (/app/src/x.ts:1:1) ${piiEmail}`,
+    ].join('\n');
+
+    const drizzleErr = new DrizzleQueryError(
+      'insert into "submissions" ("notes") values ($1)',
+      [multilineNote],
+      new Error('connection terminated unexpectedly'),
+    );
+
+    // Confirm raw V8 stack embeds both indented "at " lines from params
+    expect(drizzleErr.stack).toContain(`  at ${piiPhone}`);
+    expect(drizzleErr.stack).toContain(`    at fakeFrame (/app/src/x.ts:1:1) ${piiEmail}`);
+
+    const serialized = serializeSafeError(drizzleErr);
+    const json = JSON.stringify(serialized);
+    expect(json).not.toContain(piiEmail);
+    expect(json).not.toContain(piiPhone);
+    expect(json).not.toContain('fakeFrame');
+    expect(json).not.toContain('Please meet me tomorrow');
+    expect(serialized.type).toBe('DrizzleQueryError');
+    expect(serialized.message).toBe('Database query failed');
+    expect(typeof serialized.stack).toBe('string');
+    expect(String(serialized.stack).startsWith('DrizzleQueryError: Database query failed\n')).toBe(
+      true,
+    );
+    expect(String(serialized.stack)).toMatch(/^ {4}at\s/m);
+
+    // Fail closed when stack header no longer matches rawMessage (e.g., mutated message after stack materialized)
+    const tamperedDrizzle = new DrizzleQueryError(
+      'insert into "submissions" ("notes") values ($1)',
+      [`  at ${piiPhone} ${piiEmail}`],
+      new Error('boom'),
+    );
+    expect(tamperedDrizzle.stack).toContain(piiEmail);
+    tamperedDrizzle.message = 'Failed query: overwritten';
+    const serializedTampered = serializeSafeError(tamperedDrizzle);
+    expect(serializedTampered.stack).toBeUndefined();
+    expect(JSON.stringify(serializedTampered)).not.toContain(piiEmail);
+    expect(JSON.stringify(serializedTampered)).not.toContain(piiPhone);
+
+    // Public 1-arg signature works cleanly as an Array.prototype.map callback
+    const mapped = [new Error('first'), new Error('second')].map(serializeSafeError);
+    expect(mapped).toHaveLength(2);
+    expect(mapped[0]?.message).toBe('first');
+    expect(mapped[1]?.message).toBe('second');
   });
 });

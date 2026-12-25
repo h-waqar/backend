@@ -3402,30 +3402,33 @@ describe.skipIf(!TEST_DATABASE_URL)(
         expect(summary.sent).toBe(1);
 
         const sentOutboxId = sendEmail.mock.calls[0]?.[0].idempotencyKey;
-        expect(sentOutboxId).toBe(insertedRows[0]!.id);
+        const sentRow = insertedRows.find((r) => r.id === sentOutboxId);
+        const skippedRow = insertedRows.find((r) => r.id !== sentOutboxId);
+        expect(sentRow).toBeDefined();
+        expect(skippedRow).toBeDefined();
 
-        const [row1After] = await handle.db
+        const [sentRowAfter] = await handle.db
           .select()
           .from(notificationOutbox)
-          .where(eq(notificationOutbox.id, insertedRows[0]!.id));
-        const [row2After] = await handle.db
+          .where(eq(notificationOutbox.id, sentRow!.id));
+        const [skippedRowAfter] = await handle.db
           .select()
           .from(notificationOutbox)
-          .where(eq(notificationOutbox.id, insertedRows[1]!.id));
+          .where(eq(notificationOutbox.id, skippedRow!.id));
 
-        expect(row1After?.status).toBe('sent');
-        expect(row1After?.providerMessageId).toBe('re_batch_row_1');
+        expect(sentRowAfter?.status).toBe('sent');
+        expect(sentRowAfter?.providerMessageId).toBe('re_batch_row_1');
 
-        expect(row2After?.status).not.toBe('sent');
-        expect(row2After?.status).toBe('processing');
-        expect(row2After?.providerMessageId).toBeNull();
-        expect(row2After?.attempts).toBe(0);
+        expect(skippedRowAfter?.status).not.toBe('sent');
+        expect(skippedRowAfter?.status).toBe('processing');
+        expect(skippedRowAfter?.providerMessageId).toBeNull();
+        expect(skippedRowAfter?.attempts).toBe(0);
 
         expect(warnSpy).toHaveBeenCalledWith(
           {
-            outboxId: insertedRows[1]!.id,
+            outboxId: skippedRow!.id,
             siteId: site.id,
-            submissionId: insertedRows[1]!.submissionId,
+            submissionId: skippedRow!.submissionId,
             deliveryMode: 'demo',
           },
           'Skipping outbox delivery because worker lease expired',

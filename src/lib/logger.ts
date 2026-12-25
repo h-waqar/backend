@@ -7,7 +7,7 @@ const MAX_ERROR_DEPTH = 5;
 const MAX_AGGREGATE_ERRORS = 5;
 const PARAMS_SUFFIX_PATTERN = /\r?\nparams:[\s\S]*$/i;
 const FAILED_QUERY_PREFIX_PATTERN = /^Failed query:/i;
-const STACK_FRAME_PATTERN = /^\s+at\s/;
+const V8_STACK_FRAME_PATTERN = /^ {4}at\s/;
 
 type FastifyErrorSerializer = NonNullable<NonNullable<FastifyLoggerOptions['serializers']>['err']>;
 
@@ -46,11 +46,112 @@ function resolveErrorType(err: object, rec: Record<string, unknown>, isDrizzle: 
   return 'Error';
 }
 
-function sanitizeStack(rawStack: unknown, type: string, safeMessage: string): string | undefined {
+function matchHeaderPrefix(rawStack: string, rawMessage: string, rawName: string): string | null {
+  const checkAt = (offset: number): string | null => {
+    if (!rawStack.startsWith(rawMessage, offset)) {
+      return null;
+    }
+    const after = rawStack.slice(offset + rawMessage.length);
+    if (after.length === 0 || after.startsWith('\n') || after.startsWith('\r\n')) {
+      return after;
+    }
+    return null;
+  };
+
+  const direct = checkAt(0);
+  if (direct !== null) {
+    return direct;
+  }
+
+  if (rawName.length > 0 && rawStack.startsWith(`${rawName}: `)) {
+    const named = checkAt(rawName.length + 2);
+    if (named !== null) {
+      return named;
+    }
+  }
+
+  const firstNewlineIdx = rawStack.indexOf('\n');
+  const firstLineEnd = firstNewlineIdx === -1 ? rawStack.length : firstNewlineIdx;
+  const firstLine = rawStack.slice(0, firstLineEnd);
+  let searchFrom = 0;
+  while (searchFrom < firstLine.length) {
+    const colonIdx = firstLine.indexOf(': ', searchFrom);
+    if (colonIdx === -1) break;
+    const candidate = checkAt(colonIdx + 2);
+    if (candidate !== null) {
+      return candidate;
+    }
+    searchFrom = colonIdx + 2;
+  }
+
+  return null;
+}
+
+function stripLeadingMessageHeader(
+  rawStack: string,
+  rawMessage: string,
+  rawName: string,
+): string | null {
+  const exact = matchHeaderPrefix(rawStack, rawMessage, rawName);
+  if (exact !== null) {
+    return exact;
+  }
+
+  // Fallback for CRLF-normalized stacks while still requiring exact prefix match
+  const normalizedStack = rawStack.replace(/\r\n/g, '\n');
+  const normalizedMessage = rawMessage.replace(/\r\n/g, '\n');
+  if (normalizedStack !== rawStack || normalizedMessage !== rawMessage) {
+    return matchHeaderPrefix(normalizedStack, normalizedMessage, rawName);
+  }
+
+  return null;
+}
+
+function extractTrailingV8Frames(text: string): string[] {
+  const lines = text.split(/\r?\n/);
+  let end = lines.length;
+  while (end > 0 && lines[end - 1] === '') {
+    end -= 1;
+  }
+  let start = end;
+  while (start > 0 && V8_STACK_FRAME_PATTERN.test(lines[start - 1]!)) {
+    start -= 1;
+  }
+  return lines.slice(start, end);
+}
+
+function sanitizeStack(
+  rawStack: unknown,
+  rawMessage: unknown,
+  rawName: unknown,
+  type: string,
+  safeMessage: string,
+  drizzleError: boolean,
+): string | undefined {
   if (typeof rawStack !== 'string' || rawStack.length === 0) {
     return undefined;
   }
-  const frameLines = rawStack.split(/\r?\n/).filter((line) => STACK_FRAME_PATTERN.test(line));
+
+  const messageText = typeof rawMessage === 'string' ? rawMessage : '';
+  const nameText = typeof rawName === 'string' ? rawName : '';
+  let remainder: string;
+
+  if (messageText.length > 0) {
+    const stripped = stripLeadingMessageHeader(rawStack, messageText, nameText);
+    if (stripped === null) {
+      // Fail closed whenever the leading message header cannot be cleanly stripped
+      return undefined;
+    }
+    remainder = stripped;
+  } else {
+    if (drizzleError) {
+      return undefined;
+    }
+    const firstNewlineIdx = rawStack.indexOf('\n');
+    remainder = firstNewlineIdx === -1 ? '' : rawStack.slice(firstNewlineIdx + 1);
+  }
+
+  const frameLines = extractTrailingV8Frames(remainder);
   if (frameLines.length === 0) {
     return undefined;
   }
@@ -58,15 +159,10 @@ function sanitizeStack(rawStack: unknown, type: string, safeMessage: string): st
   return [header, ...frameLines].join('\n');
 }
 
-/**
- * Allowlist-only error serializer for Pino/Fastify logs.
- * Prevents Drizzle SQL/params, Postgres `detail`/`internalQuery`/`where`/`parameters`,
- * and V8 `stack` headers from leaking customer PII into application logs.
- */
-export function serializeSafeError(
+function serializeSafeErrorInternal(
   err: unknown,
-  depth = 0,
-  seen = new WeakSet<object>(),
+  depth: number,
+  seen: WeakSet<object>,
 ): Record<string, unknown> {
   if (err === null || typeof err !== 'object') {
     return {
@@ -132,22 +228,38 @@ export function serializeSafeError(
     serialized.routine = rec.routine;
   }
 
-  const safeStack = sanitizeStack(rec.stack, type, safeMessage);
+  const safeStack = sanitizeStack(
+    rec.stack,
+    rec.message,
+    rec.name,
+    type,
+    safeMessage,
+    drizzleError,
+  );
   if (safeStack !== undefined) {
     serialized.stack = safeStack;
   }
 
   if ('cause' in rec && rec.cause !== undefined && rec.cause !== null) {
-    serialized.cause = serializeSafeError(rec.cause, depth + 1, seen);
+    serialized.cause = serializeSafeErrorInternal(rec.cause, depth + 1, seen);
   }
 
   if (Array.isArray(rec.errors) && rec.errors.length > 0) {
     serialized.errors = rec.errors
       .slice(0, MAX_AGGREGATE_ERRORS)
-      .map((entry) => serializeSafeError(entry, depth + 1, seen));
+      .map((entry) => serializeSafeErrorInternal(entry, depth + 1, seen));
   }
 
   return serialized;
+}
+
+/**
+ * Allowlist-only error serializer for Pino/Fastify logs.
+ * Prevents Drizzle SQL/params, Postgres `detail`/`internalQuery`/`where`/`parameters`,
+ * and V8 `stack` headers from leaking customer PII into application logs.
+ */
+export function serializeSafeError(err: unknown): Record<string, unknown> {
+  return serializeSafeErrorInternal(err, 0, new WeakSet<object>());
 }
 
 export function buildLoggerOptions(
