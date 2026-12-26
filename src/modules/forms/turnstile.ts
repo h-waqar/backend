@@ -5,6 +5,12 @@ const ISO_TIMESTAMP_PATTERN =
 
 const UNAVAILABLE_MESSAGE = 'Verification service temporarily unavailable. Please try again.';
 const INVALID_MESSAGE = 'Bot verification failed. Please try again.';
+const TURNSTILE_SERVER_ERROR_CODES = new Set([
+  'internal-error',
+  'invalid-input-secret',
+  'missing-input-secret',
+  'bad-request',
+]);
 
 export interface TurnstileVerifyParams {
   token: string;
@@ -30,6 +36,7 @@ export type TurnstileVerifyResult =
       ok: false;
       reason: 'unavailable';
       message: string;
+      errorCodes?: string[];
     };
 
 export interface TurnstileVerifier {
@@ -45,11 +52,12 @@ export interface CreateTurnstileVerifierOptions {
   now?: () => Date;
 }
 
-function unavailableResult(): TurnstileVerifyResult {
+function unavailableResult(errorCodes?: string[]): TurnstileVerifyResult {
   return {
     ok: false,
     reason: 'unavailable',
     message: UNAVAILABLE_MESSAGE,
+    ...(errorCodes && errorCodes.length > 0 ? { errorCodes } : {}),
   };
 }
 
@@ -70,7 +78,8 @@ function parseErrorCodes(raw: unknown): string[] {
 /**
  * Single-widget Cloudflare Turnstile verifier.
  * Fails closed (`reason: 'unavailable'` -> HTTP 503) when unconfigured, timed out,
- * unreachable, returning non-2xx, or returning malformed JSON.
+ * unreachable, returning non-2xx, returning malformed JSON, or returning Cloudflare
+ * server/configuration error codes.
  */
 export function createTurnstileVerifier(
   options: CreateTurnstileVerifierOptions,
@@ -139,6 +148,12 @@ export function createTurnstileVerifier(
 
       const errorCodes = parseErrorCodes(data['error-codes']);
       if (data.success !== true) {
+        const serverErrorCodes = errorCodes.filter((code) =>
+          TURNSTILE_SERVER_ERROR_CODES.has(code),
+        );
+        if (serverErrorCodes.length > 0) {
+          return unavailableResult(serverErrorCodes);
+        }
         return invalidResult(errorCodes);
       }
 

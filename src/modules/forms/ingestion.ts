@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { and, asc, desc, eq, gt, gte, isNull, or, sql } from 'drizzle-orm';
 import type { AppDatabase } from '../../db/client.js';
 import {
@@ -11,7 +12,11 @@ import {
 } from '../../db/schema.js';
 import { normalizeOrigin, type AppEnv } from '../../lib/env.js';
 import { generateReferenceId, hashClientIp, hashRequestPayload } from '../../lib/reference-id.js';
-import type { OutboxLogger, OutboxWorker } from './outbox-worker.js';
+import {
+  DEFAULT_OUTBOX_MAX_ATTEMPTS,
+  type OutboxLogger,
+  type OutboxWorker,
+} from './outbox-worker.js';
 import {
   formatZodError,
   formSubmissionBodySchema,
@@ -26,6 +31,7 @@ const IDEMPOTENCY_CONFLICT_MESSAGE =
   'Idempotency-Key was already used with a different submission payload.';
 const DEMO_QUOTA_LOCK_CLASS_ID = 724001;
 const DEMO_QUOTA_LOCK_OBJ_ID = 1;
+const SUBMISSION_DEDUP_LOCK_CLASS_ID = 724002;
 const MAX_REF_ID_ATTEMPTS = 5;
 
 export interface FormSubmissionSuccessBody {
@@ -141,6 +147,14 @@ function sanitizeUserAgent(raw: string | string[] | undefined): string | null {
   const cleaned = raw.replace(/\0/g, '').trim();
   if (cleaned.length === 0) return null;
   return cleaned.slice(0, 512);
+}
+
+function hashDedupLockKey(siteId: string, formType: string, payloadFingerprint: string): number {
+  return crypto
+    .createHash('sha256')
+    .update(`${siteId}|${formType}|${payloadFingerprint}`)
+    .digest()
+    .readInt32BE(0);
 }
 
 /**
@@ -312,6 +326,19 @@ export function createFormSubmissionHandler(
 
     if (!verification.ok) {
       if (verification.reason === 'unavailable') {
+        const errorCodes =
+          'errorCodes' in verification && Array.isArray(verification.errorCodes)
+            ? verification.errorCodes
+            : [];
+        input.logger.warn(
+          {
+            siteId: site.id,
+            siteSlug: site.slug,
+            reason: 'unavailable',
+            ...(errorCodes.length > 0 ? { turnstileErrorCodes: errorCodes } : {}),
+          },
+          'Turnstile verification unavailable',
+        );
         return {
           statusCode: 503,
           body: {
@@ -344,7 +371,12 @@ export function createFormSubmissionHandler(
     let txOutcome: TxOutcome;
     try {
       txOutcome = await db.transaction(async (tx): Promise<TxOutcome> => {
-        const [currentSite] = await tx.select().from(sites).where(eq(sites.id, site.id)).limit(1);
+        const [currentSite] = await tx
+          .select()
+          .from(sites)
+          .where(eq(sites.id, site.id))
+          .limit(1)
+          .for('share');
 
         if (
           !currentSite ||
@@ -357,6 +389,17 @@ export function createFormSubmissionHandler(
         const captureMode: DeliveryMode = currentSite.mode;
 
         if (env.submissionDedupWindowMs > 0) {
+          // Serialize sliding-window dedup checks per (site, formType, payloadFingerprint)
+          // strictly before DEMO_QUOTA_LOCK_CLASS_ID (724002 -> 724001) to prevent deadlocks.
+          const dedupLockObjId = hashDedupLockKey(
+            currentSite.id,
+            submissionData.formType,
+            payloadFingerprint,
+          );
+          await tx.execute(
+            sql`SELECT pg_advisory_xact_lock(${SUBMISSION_DEDUP_LOCK_CLASS_ID}, ${dedupLockObjId})`,
+          );
+
           const cutoffExpr = hasCustomClock
             ? sql`CAST(${new Date(currentNow.getTime() - env.submissionDedupWindowMs).toISOString()} AS timestamptz)`
             : sql`now() - (CAST(${env.submissionDedupWindowMs} AS double precision) * interval '1 millisecond')`;
@@ -512,6 +555,7 @@ export function createFormSubmissionHandler(
                   recipientEmail: recipient.email,
                   provider: 'resend',
                   status: 'pending' as const,
+                  maxAttempts: DEFAULT_OUTBOX_MAX_ATTEMPTS,
                   payload: {
                     referenceId: insertedSubmission.referenceId,
                     formType: submissionData.formType,
@@ -550,6 +594,7 @@ export function createFormSubmissionHandler(
               recipientEmail: currentSite.notificationEmail,
               provider: 'resend',
               status: 'pending',
+              maxAttempts: DEFAULT_OUTBOX_MAX_ATTEMPTS,
               payload: {
                 referenceId: insertedSubmission.referenceId,
                 formType: submissionData.formType,

@@ -1,6 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
 import { computeSubmissionPayloadFingerprint } from '../../src/modules/forms/ingestion.js';
 import {
+  DEFAULT_OUTBOX_BACKOFF_MULTIPLIER,
+  DEFAULT_OUTBOX_BASE_BACKOFF_MS,
+  DEFAULT_OUTBOX_BATCH_SIZE,
+  DEFAULT_OUTBOX_JITTER_RATIO,
+  DEFAULT_OUTBOX_LEASE_MS,
+  DEFAULT_OUTBOX_MAX_ATTEMPTS,
+  DEFAULT_OUTBOX_MAX_BACKOFF_MS,
+  computeOutboxRetryBackoffMs,
+} from '../../src/modules/forms/outbox-worker.js';
+import {
   RESEND_API_URL,
   createResendClient,
   escapeHtml,
@@ -322,7 +332,7 @@ describe('createTurnstileVerifier', () => {
     }
   });
 
-  it('returns reason: invalid when Cloudflare reports success: false', async () => {
+  it('returns reason: invalid when Cloudflare reports success: false with client-only error codes', async () => {
     const verifier = createTurnstileVerifier({
       secretKey: VALID_SECRET,
       fetchImpl: vi.fn<typeof fetch>(
@@ -350,6 +360,49 @@ describe('createTurnstileVerifier', () => {
       message: 'Bot verification failed. Please try again.',
       errorCodes: ['invalid-input-response', 'timeout-or-duplicate'],
     });
+  });
+
+  it('maps Cloudflare server/configuration error codes (alone or mixed with client errors) to reason: unavailable', async () => {
+    const cases: Array<{ reported: string[]; expected: string[] }> = [
+      { reported: ['internal-error'], expected: ['internal-error'] },
+      { reported: ['invalid-input-secret'], expected: ['invalid-input-secret'] },
+      { reported: ['missing-input-secret'], expected: ['missing-input-secret'] },
+      { reported: ['bad-request'], expected: ['bad-request'] },
+      {
+        reported: ['invalid-input-response', 'internal-error'],
+        expected: ['internal-error'],
+      },
+    ];
+
+    for (const testCase of cases) {
+      const verifier = createTurnstileVerifier({
+        secretKey: VALID_SECRET,
+        fetchImpl: vi.fn<typeof fetch>(
+          async () =>
+            new Response(
+              JSON.stringify({
+                success: false,
+                'error-codes': testCase.reported,
+              }),
+              { status: 200 },
+            ),
+        ),
+        now: () => FIXED_NOW,
+      });
+
+      const result = await verifier.verify({
+        token: 'some-token',
+        expectedHostname: 'demo.v3.cardetailing.hwaqar.me',
+        expectedAction: 'form_submit',
+      });
+
+      expect(result).toEqual({
+        ok: false,
+        reason: 'unavailable',
+        message: 'Verification service temporarily unavailable. Please try again.',
+        errorCodes: testCase.expected,
+      });
+    }
   });
 
   it('enforces hostname match (case-insensitively) and rejects hostname mismatches', async () => {
@@ -899,6 +952,130 @@ describe('createResendClient and renderSubmissionEmail', () => {
         expect(rendered.replyTo).toBeUndefined();
         expect('replyTo' in rendered).toBe(false);
       }
+    });
+  });
+});
+
+describe('outbox defaults and multi-hour retry backoff', () => {
+  it('keeps worst-case batch Resend timeout strictly under lease duration with headroom and max attempts within DB bounds', () => {
+    const worstCaseBatchResendTimeoutMs = DEFAULT_OUTBOX_BATCH_SIZE * 10_000;
+
+    expect(DEFAULT_OUTBOX_BATCH_SIZE).toBe(4);
+    expect(DEFAULT_OUTBOX_LEASE_MS).toBe(120_000);
+    expect(worstCaseBatchResendTimeoutMs).toBe(40_000);
+    expect(worstCaseBatchResendTimeoutMs).toBeLessThan(DEFAULT_OUTBOX_LEASE_MS);
+
+    expect(DEFAULT_OUTBOX_MAX_ATTEMPTS).toBe(10);
+    expect(DEFAULT_OUTBOX_MAX_ATTEMPTS).toBeGreaterThanOrEqual(1);
+    expect(DEFAULT_OUTBOX_MAX_ATTEMPTS).toBeLessThanOrEqual(20);
+  });
+
+  describe('computeOutboxRetryBackoffMs', () => {
+    it('honors explicit retryAfterMs without jittering and clamps to [0, maxBackoffMs]', () => {
+      expect(
+        computeOutboxRetryBackoffMs({
+          attempts: 0,
+          retryAfterMs: 45_000,
+          random: () => 0,
+        }),
+      ).toBe(45_000);
+      expect(
+        computeOutboxRetryBackoffMs({
+          attempts: 4,
+          retryAfterMs: 45_000,
+          random: () => 1,
+        }),
+      ).toBe(45_000);
+
+      expect(
+        computeOutboxRetryBackoffMs({
+          attempts: 0,
+          retryAfterMs: -5_000,
+          random: () => 0.5,
+        }),
+      ).toBe(0);
+      expect(
+        computeOutboxRetryBackoffMs({
+          attempts: 0,
+          retryAfterMs: 10_000_000,
+          random: () => 0.5,
+        }),
+      ).toBe(DEFAULT_OUTBOX_MAX_BACKOFF_MS);
+      expect(
+        computeOutboxRetryBackoffMs({
+          attempts: 0,
+          maxBackoffMs: 60_000,
+          retryAfterMs: 120_000,
+          random: () => 0.5,
+        }),
+      ).toBe(60_000);
+    });
+
+    it('returns 0 when baseBackoffMs <= 0', () => {
+      expect(
+        computeOutboxRetryBackoffMs({
+          attempts: 0,
+          baseBackoffMs: 0,
+          random: () => 0.5,
+        }),
+      ).toBe(0);
+      expect(
+        computeOutboxRetryBackoffMs({
+          attempts: 3,
+          baseBackoffMs: -1_000,
+          random: () => 1,
+        }),
+      ).toBe(0);
+    });
+
+    it('matches exact multi-hour retry schedule across attempts 0..8 at midpoint, minimum, and maximum jitter', () => {
+      expect(DEFAULT_OUTBOX_BASE_BACKOFF_MS).toBe(30_000);
+      expect(DEFAULT_OUTBOX_BACKOFF_MULTIPLIER).toBe(3);
+      expect(DEFAULT_OUTBOX_MAX_BACKOFF_MS).toBe(3_600_000);
+      expect(DEFAULT_OUTBOX_JITTER_RATIO).toBe(0.15);
+
+      const attemptIndices = Array.from({ length: DEFAULT_OUTBOX_MAX_ATTEMPTS - 1 }, (_, i) => i);
+
+      // Midpoint (random = 0.5): zero jitter offset -> exact deterministic schedule summing to 18,030,000 ms (~5.01h)
+      const midpointSchedule = attemptIndices.map((attempts) =>
+        computeOutboxRetryBackoffMs({
+          attempts,
+          random: () => 0.5,
+        }),
+      );
+      expect(midpointSchedule).toEqual([
+        30_000, 90_000, 270_000, 810_000, 2_430_000, 3_600_000, 3_600_000, 3_600_000, 3_600_000,
+      ]);
+      const midpointTotalMs = midpointSchedule.reduce((sum, ms) => sum + ms, 0);
+      expect(midpointTotalMs).toBe(18_030_000);
+      expect(midpointTotalMs).toBeGreaterThan(4 * 3_600_000);
+
+      // Minimum jitter (random = 0): still spans > 4 hours across 9 retries and never exceeds maxBackoffMs
+      const minJitterSchedule = attemptIndices.map((attempts) =>
+        computeOutboxRetryBackoffMs({
+          attempts,
+          random: () => 0,
+        }),
+      );
+      const minJitterTotalMs = minJitterSchedule.reduce((sum, ms) => sum + ms, 0);
+      expect(minJitterTotalMs).toBeGreaterThan(4 * 3_600_000);
+      for (const delayMs of minJitterSchedule) {
+        expect(delayMs).toBeGreaterThan(0);
+        expect(delayMs).toBeLessThanOrEqual(DEFAULT_OUTBOX_MAX_BACKOFF_MS);
+      }
+
+      // Maximum jitter (random = 1): every retry is capped at maxBackoffMs (3,600,000 ms)
+      const maxJitterSchedule = attemptIndices.map((attempts) =>
+        computeOutboxRetryBackoffMs({
+          attempts,
+          random: () => 1,
+        }),
+      );
+      for (const delayMs of maxJitterSchedule) {
+        expect(delayMs).toBeGreaterThan(0);
+        expect(delayMs).toBeLessThanOrEqual(DEFAULT_OUTBOX_MAX_BACKOFF_MS);
+      }
+      expect(maxJitterSchedule.slice(5)).toEqual([3_600_000, 3_600_000, 3_600_000, 3_600_000]);
     });
   });
 });

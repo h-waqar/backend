@@ -72,6 +72,19 @@ function makeTestEnv(overrides: Record<string, string | undefined> = {}): AppEnv
   });
 }
 
+function makeProdEnv(overrides: Record<string, string | undefined> = {}): AppEnv {
+  return parseEnv({
+    NODE_ENV: 'production',
+    APP_ENV: 'production',
+    ALLOW_LIVE_DELIVERY: 'true',
+    DATABASE_URL: TEST_DATABASE_URL,
+    DATABASE_SSL: 'require',
+    LOG_LEVEL: 'silent',
+    ...STRONG_SECRETS,
+    ...overrides,
+  });
+}
+
 function makeSilentLogger(): OutboxLogger {
   return {
     info: vi.fn(),
@@ -1028,6 +1041,779 @@ describe.skipIf(!TEST_DATABASE_URL)(
         expect(delivered?.status).toBe('sent');
         expect(delivered?.providerMessageId).toBe('re_retried_success');
         expect(delivered?.sentAt).toBeInstanceOf(Date);
+        expect(worker.hasPendingTimer()).toBe(false);
+      });
+
+      async function seedLiveDeadLetterFixture(params: {
+        suffix: string;
+        slugPrefix: string;
+        prefixTag: string;
+        notificationEmail: string;
+        lastError?: string;
+      }) {
+        const originalLastError = params.lastError ?? 'Resend API temporary failure (HTTP 503).';
+        const [site] = await handle.db
+          .insert(sites)
+          .values({
+            slug: `${params.slugPrefix}-${params.suffix}`,
+            name: `Live DLQ ${params.slugPrefix}`,
+            mode: 'live',
+            timezone: 'America/Chicago',
+            referencePrefix: makePrefix(params.prefixTag, params.suffix),
+            notificationEmail: params.notificationEmail,
+            liveEnabledAt: new Date(),
+          })
+          .returning();
+        trackedSiteIds.push(site!.id);
+
+        const referenceId = generateReferenceId(site!.referencePrefix);
+        const [submission] = await handle.db
+          .insert(submissions)
+          .values({
+            siteId: site!.id,
+            formType: 'contact',
+            referenceId,
+            modeAtCapture: 'live',
+            customerName: 'Jordan Lee',
+            customerContact: '+1-555-0191',
+            customerEmail: `customer-${params.suffix}@example.test`,
+            notes: 'Requesting service quote.',
+            idempotencyKey: `idem-${params.slugPrefix}-${params.suffix}`,
+            requestHash: 'a'.repeat(64),
+          })
+          .returning();
+
+        const [outboxRow] = await handle.db
+          .insert(notificationOutbox)
+          .values({
+            siteId: site!.id,
+            submissionId: submission!.id,
+            deliveryMode: 'live',
+            testRecipientId: null,
+            recipientEmail: params.notificationEmail,
+            status: 'dead_letter',
+            attempts: 5,
+            maxAttempts: 5,
+            lastError: originalLastError,
+            payload: { referenceId, formType: 'contact', siteSlug: site!.slug },
+          })
+          .returning();
+
+        return {
+          site: site!,
+          submission: submission!,
+          outboxRow: outboxRow!,
+          originalLastError,
+        };
+      }
+
+      async function seedDemoDeadLetterFixture(params: {
+        suffix: string;
+        slugPrefix: string;
+        prefixTag: string;
+        recipientEmail: string;
+        lastError?: string;
+      }) {
+        const originalLastError = params.lastError ?? 'Resend API temporary failure (HTTP 503).';
+        const [site] = await handle.db
+          .insert(sites)
+          .values({
+            slug: `${params.slugPrefix}-${params.suffix}`,
+            name: `Demo DLQ ${params.slugPrefix}`,
+            mode: 'demo',
+            timezone: 'America/Chicago',
+            referencePrefix: makePrefix(params.prefixTag, params.suffix),
+          })
+          .returning();
+        trackedSiteIds.push(site!.id);
+
+        const [recipient] = await handle.db
+          .insert(testRecipients)
+          .values({
+            siteId: site!.id,
+            email: params.recipientEmail,
+          })
+          .returning();
+
+        const referenceId = generateReferenceId(site!.referencePrefix);
+        const [submission] = await handle.db
+          .insert(submissions)
+          .values({
+            siteId: site!.id,
+            formType: 'contact',
+            referenceId,
+            modeAtCapture: 'demo',
+            customerName: 'Taylor Morgan',
+            customerContact: '+1-555-0192',
+            customerEmail: `customer-${params.suffix}@example.test`,
+            notes: 'Demo form submission.',
+            idempotencyKey: `idem-${params.slugPrefix}-${params.suffix}`,
+            requestHash: 'b'.repeat(64),
+          })
+          .returning();
+
+        const [outboxRow] = await handle.db
+          .insert(notificationOutbox)
+          .values({
+            siteId: site!.id,
+            submissionId: submission!.id,
+            deliveryMode: 'demo',
+            testRecipientId: recipient!.id,
+            recipientEmail: params.recipientEmail,
+            status: 'dead_letter',
+            attempts: 5,
+            maxAttempts: 5,
+            lastError: originalLastError,
+            payload: { referenceId, formType: 'contact', siteSlug: site!.slug },
+          })
+          .returning();
+
+        return {
+          site: site!,
+          recipient: recipient!,
+          submission: submission!,
+          outboxRow: outboxRow!,
+          originalLastError,
+        };
+      }
+
+      it('rejects retrying a live dead-letter row with 409 when ALLOW_LIVE_DELIVERY=false without mutating status or nudging worker', async () => {
+        const suffix = uniqueSuffix();
+        const env = makeTestEnv();
+        expect(env.allowLiveDelivery).toBe(false);
+
+        const { outboxRow, originalLastError } = await seedLiveDeadLetterFixture({
+          suffix,
+          slugPrefix: 'dlq-live-off',
+          prefixTag: 'L',
+          notificationEmail: `owner-live-off-${suffix}@example.test`,
+        });
+
+        const { client: resend, sendEmail } = makeResendMock();
+        const worker = createOutboxWorker({
+          db: handle.db,
+          env,
+          resend,
+          logger: makeSilentLogger(),
+        });
+        trackedWorkers.push(worker);
+        const nudgeSpy = vi.spyOn(worker, 'nudge');
+
+        const { app } = await mountApp({
+          env,
+          turnstile: makeTurnstileMock(),
+          resend,
+          outboxWorker: worker,
+        });
+
+        const retryRes = await app.inject({
+          method: 'POST',
+          url: `/v1/admin/outbox/${outboxRow.id}/retry`,
+          headers: { authorization: `Bearer ${env.adminApiKey}` },
+        });
+        expect(retryRes.statusCode).toBe(409);
+        const retryBody = retryRes.json<{ ok: boolean; message: string }>();
+        expect(retryBody.ok).toBe(false);
+        expect(retryBody.message).toContain('ALLOW_LIVE_DELIVERY');
+        expect(nudgeSpy).not.toHaveBeenCalled();
+        expect(sendEmail).not.toHaveBeenCalled();
+
+        const [persisted] = await handle.db
+          .select()
+          .from(notificationOutbox)
+          .where(eq(notificationOutbox.id, outboxRow.id));
+        expect(persisted?.status).toBe('dead_letter');
+        expect(persisted?.attempts).toBe(5);
+        expect(persisted?.lastError).toBe(originalLastError);
+        expect(persisted?.leasedUntil).toBeNull();
+      });
+
+      it('rejects retrying a live dead-letter row with 409 when site was demoted from live to demo', async () => {
+        const suffix = uniqueSuffix();
+        const env = makeProdEnv();
+        expect(env.allowLiveDelivery).toBe(true);
+
+        const { site, outboxRow, originalLastError } = await seedLiveDeadLetterFixture({
+          suffix,
+          slugPrefix: 'dlq-demoted',
+          prefixTag: 'M',
+          notificationEmail: `owner-demoted-${suffix}@example.test`,
+        });
+
+        await handle.db
+          .update(sites)
+          .set({ mode: 'demo', updatedAt: new Date() })
+          .where(eq(sites.id, site.id));
+
+        const { client: resend, sendEmail } = makeResendMock();
+        const worker = createOutboxWorker({
+          db: handle.db,
+          env,
+          resend,
+          logger: makeSilentLogger(),
+        });
+        trackedWorkers.push(worker);
+        const nudgeSpy = vi.spyOn(worker, 'nudge');
+
+        const { app } = await mountApp({
+          env,
+          turnstile: makeTurnstileMock(),
+          resend,
+          outboxWorker: worker,
+        });
+
+        const retryRes = await app.inject({
+          method: 'POST',
+          url: `/v1/admin/outbox/${outboxRow.id}/retry`,
+          headers: { authorization: `Bearer ${env.adminApiKey}` },
+        });
+        expect(retryRes.statusCode).toBe(409);
+        const retryBody = retryRes.json<{ ok: boolean; message: string }>();
+        expect(retryBody.ok).toBe(false);
+        expect(retryBody.message).toContain('live mode');
+        expect(nudgeSpy).not.toHaveBeenCalled();
+        expect(sendEmail).not.toHaveBeenCalled();
+
+        const [persisted] = await handle.db
+          .select()
+          .from(notificationOutbox)
+          .where(eq(notificationOutbox.id, outboxRow.id));
+        expect(persisted?.status).toBe('dead_letter');
+        expect(persisted?.attempts).toBe(5);
+        expect(persisted?.lastError).toBe(originalLastError);
+        expect(persisted?.leasedUntil).toBeNull();
+      });
+
+      it('retargets and retries a live dead-letter row to the updated site notificationEmail with a fresh idempotency key (including A -> B -> A oscillation)', async () => {
+        const suffix = uniqueSuffix();
+        const env = makeProdEnv();
+        const oldEmail = `owner-old-${suffix}@example.test`;
+        const newEmail = `owner-new-${suffix}@example.test`;
+
+        const { site, outboxRow, originalLastError } = await seedLiveDeadLetterFixture({
+          suffix,
+          slugPrefix: 'dlq-rotated',
+          prefixTag: 'N',
+          notificationEmail: oldEmail,
+        });
+
+        const { client: resend, sendEmail } = makeResendMock();
+        sendEmail
+          .mockResolvedValueOnce({
+            ok: false,
+            retryable: false,
+            statusCode: 422,
+            error: 'Resend API rejected request (HTTP 422: validation_error).',
+          })
+          .mockResolvedValueOnce({
+            ok: true,
+            messageId: 're_dlq_osc_success',
+          });
+
+        const worker = createOutboxWorker({
+          db: handle.db,
+          env,
+          resend,
+          logger: makeSilentLogger(),
+        });
+        trackedWorkers.push(worker);
+        const nudgeSpy = vi.spyOn(worker, 'nudge').mockImplementation(() => {});
+
+        const { app } = await mountApp({
+          env,
+          turnstile: makeTurnstileMock(),
+          resend,
+          outboxWorker: worker,
+        });
+
+        // PATCH site email A -> B: dead_letter row stays in dead_letter without auto-nudge
+        const patchToNew = await app.inject({
+          method: 'PATCH',
+          url: `/v1/admin/sites/${site.slug}`,
+          headers: {
+            authorization: `Bearer ${env.adminApiKey}`,
+            'content-type': 'application/json',
+          },
+          payload: { notificationEmail: newEmail },
+        });
+        expect(patchToNew.statusCode).toBe(200);
+        expect(nudgeSpy).not.toHaveBeenCalled();
+
+        const [stillDlq] = await handle.db
+          .select()
+          .from(notificationOutbox)
+          .where(eq(notificationOutbox.id, outboxRow.id));
+        expect(stillDlq?.status).toBe('dead_letter');
+        expect(stillDlq?.recipientEmail).toBe(oldEmail);
+        expect(stillDlq?.lastError).toBe(originalLastError);
+
+        // Retry retargets dead-letter row in-place to newEmail with a fresh Resend key
+        const retryToNew = await app.inject({
+          method: 'POST',
+          url: `/v1/admin/outbox/${outboxRow.id}/retry`,
+          headers: { authorization: `Bearer ${env.adminApiKey}` },
+        });
+        expect(retryToNew.statusCode).toBe(200);
+        const retriedItem = retryToNew.json<{ ok: true; item: AdminOutboxItemDto }>().item;
+        expect(retriedItem.id).toBe(outboxRow.id);
+        expect(retriedItem.recipientEmail).toBe(newEmail);
+        expect(retriedItem.status).toBe('pending');
+        expect(retriedItem.attempts).toBe(0);
+        expect(retriedItem.lastError).toBeNull();
+        expect(nudgeSpy).toHaveBeenCalledTimes(1);
+
+        // Drain 1 fails with 422 -> back to dead_letter with newEmail and key1
+        const drain1 = await worker.drainOnce();
+        expect(drain1.deadLettered).toBe(1);
+        expect(sendEmail).toHaveBeenCalledTimes(1);
+        const call1 = sendEmail.mock.calls[0]![0];
+        expect(call1.to).toBe(newEmail);
+        expect(call1.idempotencyKey).not.toBe(outboxRow.id);
+
+        // Oscillate site email B -> A, then retry again -> succeeds with distinct key2
+        const patchBackToOld = await app.inject({
+          method: 'PATCH',
+          url: `/v1/admin/sites/${site.slug}`,
+          headers: {
+            authorization: `Bearer ${env.adminApiKey}`,
+            'content-type': 'application/json',
+          },
+          payload: { notificationEmail: oldEmail },
+        });
+        expect(patchBackToOld.statusCode).toBe(200);
+
+        const retryBackToOld = await app.inject({
+          method: 'POST',
+          url: `/v1/admin/outbox/${outboxRow.id}/retry`,
+          headers: { authorization: `Bearer ${env.adminApiKey}` },
+        });
+        expect(retryBackToOld.statusCode).toBe(200);
+        expect(
+          retryBackToOld.json<{ ok: true; item: AdminOutboxItemDto }>().item.recipientEmail,
+        ).toBe(oldEmail);
+
+        const drain2 = await worker.drainOnce();
+        expect(drain2.sent).toBe(1);
+        expect(sendEmail).toHaveBeenCalledTimes(2);
+        const call2 = sendEmail.mock.calls[1]![0];
+        expect(call2.to).toBe(oldEmail);
+        expect(call2.idempotencyKey).not.toBe(outboxRow.id);
+        expect(call2.idempotencyKey).not.toBe(call1.idempotencyKey);
+
+        const [delivered] = await handle.db
+          .select()
+          .from(notificationOutbox)
+          .where(eq(notificationOutbox.id, outboxRow.id));
+        expect(delivered?.status).toBe('sent');
+        expect(delivered?.recipientEmail).toBe(oldEmail);
+        expect(delivered?.providerMessageId).toBe('re_dlq_osc_success');
+        expect(worker.hasPendingTimer()).toBe(false);
+      });
+
+      it('rejects retrying a rotated live dead-letter row with 409 without leaking emails when a row for the current notificationEmail already exists', async () => {
+        const suffix = uniqueSuffix();
+        const env = makeProdEnv();
+        const oldEmail = `owner-dup-old-${suffix}@example.test`;
+        const newEmail = `owner-dup-new-${suffix}@example.test`;
+
+        const { site, submission, outboxRow, originalLastError } = await seedLiveDeadLetterFixture({
+          suffix,
+          slugPrefix: 'dlq-rot-dup',
+          prefixTag: 'Q',
+          notificationEmail: oldEmail,
+        });
+
+        await handle.db
+          .update(sites)
+          .set({ notificationEmail: newEmail, updatedAt: new Date() })
+          .where(eq(sites.id, site.id));
+
+        await handle.db.insert(notificationOutbox).values({
+          siteId: site.id,
+          submissionId: submission.id,
+          deliveryMode: 'live',
+          testRecipientId: null,
+          recipientEmail: newEmail,
+          status: 'sent',
+          attempts: 1,
+          maxAttempts: 5,
+          sentAt: new Date(),
+          providerMessageId: 're_existing_new_email',
+          payload: { referenceId: submission.referenceId },
+        });
+
+        const { client: resend, sendEmail } = makeResendMock();
+        const worker = createOutboxWorker({
+          db: handle.db,
+          env,
+          resend,
+          logger: makeSilentLogger(),
+        });
+        trackedWorkers.push(worker);
+        const nudgeSpy = vi.spyOn(worker, 'nudge').mockImplementation(() => {});
+
+        const { app } = await mountApp({
+          env,
+          turnstile: makeTurnstileMock(),
+          resend,
+          outboxWorker: worker,
+        });
+
+        const retryRes = await app.inject({
+          method: 'POST',
+          url: `/v1/admin/outbox/${outboxRow.id}/retry`,
+          headers: { authorization: `Bearer ${env.adminApiKey}` },
+        });
+        expect(retryRes.statusCode).toBe(409);
+        const retryBody = retryRes.json<{ ok: boolean; message: string }>();
+        expect(retryBody.ok).toBe(false);
+        expect(retryBody.message).toContain('notificationEmail');
+        expect(retryRes.body).not.toContain(oldEmail);
+        expect(retryRes.body).not.toContain(newEmail);
+        expect(nudgeSpy).not.toHaveBeenCalled();
+        expect(sendEmail).not.toHaveBeenCalled();
+
+        const [persisted] = await handle.db
+          .select()
+          .from(notificationOutbox)
+          .where(eq(notificationOutbox.id, outboxRow.id));
+        expect(persisted?.status).toBe('dead_letter');
+        expect(persisted?.attempts).toBe(5);
+        expect(persisted?.lastError).toBe(originalLastError);
+        expect(persisted?.recipientEmail).toBe(oldEmail);
+        expect(persisted?.leasedUntil).toBeNull();
+      });
+
+      it('reactivates a conflicting cancelled target row and delivers when retrying a rotated live dead-letter item', async () => {
+        const suffix = uniqueSuffix();
+        const env = makeProdEnv();
+        const oldEmail = `owner-cxl-old-${suffix}@example.test`;
+        const newEmail = `owner-cxl-new-${suffix}@example.test`;
+
+        const { site, submission, outboxRow } = await seedLiveDeadLetterFixture({
+          suffix,
+          slugPrefix: 'dlq-rot-cxl',
+          prefixTag: 'Z',
+          notificationEmail: oldEmail,
+        });
+
+        await handle.db
+          .update(sites)
+          .set({ notificationEmail: newEmail, updatedAt: new Date() })
+          .where(eq(sites.id, site.id));
+
+        const [cancelledTarget] = await handle.db
+          .insert(notificationOutbox)
+          .values({
+            siteId: site.id,
+            submissionId: submission.id,
+            deliveryMode: 'live',
+            testRecipientId: null,
+            recipientEmail: newEmail,
+            status: 'cancelled',
+            attempts: 0,
+            maxAttempts: 5,
+            lastError: 'Previously cancelled.',
+            payload: { referenceId: submission.referenceId },
+          })
+          .returning();
+
+        const { client: resend, sendEmail } = makeResendMock(async () => ({
+          ok: true,
+          messageId: 're_retry_reactivated_ok',
+        }));
+        const worker = createOutboxWorker({
+          db: handle.db,
+          env,
+          resend,
+          logger: makeSilentLogger(),
+        });
+        trackedWorkers.push(worker);
+        const nudgeSpy = vi.spyOn(worker, 'nudge').mockImplementation(() => {});
+
+        const { app } = await mountApp({
+          env,
+          turnstile: makeTurnstileMock(),
+          resend,
+          outboxWorker: worker,
+        });
+
+        const retryRes = await app.inject({
+          method: 'POST',
+          url: `/v1/admin/outbox/${outboxRow.id}/retry`,
+          headers: { authorization: `Bearer ${env.adminApiKey}` },
+        });
+        expect(retryRes.statusCode).toBe(200);
+        const retriedItem = retryRes.json<{ ok: true; item: AdminOutboxItemDto }>().item;
+        expect(retriedItem.id).toBe(cancelledTarget!.id);
+        expect(retriedItem.recipientEmail).toBe(newEmail);
+        expect(retriedItem.status).toBe('pending');
+        expect(retriedItem.attempts).toBe(0);
+        expect(retriedItem.lastError).toBeNull();
+        expect(nudgeSpy).toHaveBeenCalledTimes(1);
+
+        const [oldSuperseded] = await handle.db
+          .select()
+          .from(notificationOutbox)
+          .where(eq(notificationOutbox.id, outboxRow.id));
+        expect(oldSuperseded?.status).toBe('cancelled');
+        expect(oldSuperseded?.lastError).not.toContain(oldEmail);
+        expect(oldSuperseded?.lastError).not.toContain(newEmail);
+
+        const drain = await worker.drainOnce();
+        expect(drain.sent).toBe(1);
+        expect(sendEmail).toHaveBeenCalledTimes(1);
+        expect(sendEmail.mock.calls[0]![0].to).toBe(newEmail);
+        expect(sendEmail.mock.calls[0]![0].idempotencyKey).not.toBe(outboxRow.id);
+        expect(sendEmail.mock.calls[0]![0].idempotencyKey).not.toBe(cancelledTarget!.id);
+
+        const [delivered] = await handle.db
+          .select()
+          .from(notificationOutbox)
+          .where(eq(notificationOutbox.id, cancelledTarget!.id));
+        expect(delivered?.status).toBe('sent');
+        expect(delivered?.providerMessageId).toBe('re_retry_reactivated_ok');
+        expect(worker.hasPendingTimer()).toBe(false);
+      });
+
+      it('does not retarget pending live rows or nudge worker on PATCH when ALLOW_LIVE_DELIVERY=false', async () => {
+        const suffix = uniqueSuffix();
+        const env = makeTestEnv();
+        expect(env.allowLiveDelivery).toBe(false);
+
+        const oldEmail = `owner-ks-old-${suffix}@example.test`;
+        const newEmail = `owner-ks-new-${suffix}@example.test`;
+
+        const { site, outboxRow } = await seedLiveDeadLetterFixture({
+          suffix,
+          slugPrefix: 'patch-ks',
+          prefixTag: 'K',
+          notificationEmail: oldEmail,
+        });
+
+        await handle.db
+          .update(notificationOutbox)
+          .set({ status: 'pending', attempts: 0, lastError: null })
+          .where(eq(notificationOutbox.id, outboxRow.id));
+
+        const { client: resend, sendEmail } = makeResendMock();
+        const worker = createOutboxWorker({
+          db: handle.db,
+          env,
+          resend,
+          logger: makeSilentLogger(),
+        });
+        trackedWorkers.push(worker);
+        const nudgeSpy = vi.spyOn(worker, 'nudge').mockImplementation(() => {});
+
+        const { app } = await mountApp({
+          env,
+          turnstile: makeTurnstileMock(),
+          resend,
+          outboxWorker: worker,
+        });
+
+        const patchRes = await app.inject({
+          method: 'PATCH',
+          url: `/v1/admin/sites/${site.slug}`,
+          headers: {
+            authorization: `Bearer ${env.adminApiKey}`,
+            'content-type': 'application/json',
+          },
+          payload: { notificationEmail: newEmail },
+        });
+        expect(patchRes.statusCode).toBe(200);
+        expect(nudgeSpy).not.toHaveBeenCalled();
+        expect(sendEmail).not.toHaveBeenCalled();
+
+        const [persisted] = await handle.db
+          .select()
+          .from(notificationOutbox)
+          .where(eq(notificationOutbox.id, outboxRow.id));
+        expect(persisted?.status).toBe('pending');
+        expect(persisted?.recipientEmail).toBe(oldEmail);
+      });
+
+      it('rejects retrying a demo dead-letter row with 409 when linked test_recipient is revoked', async () => {
+        const suffix = uniqueSuffix();
+        const env = makeTestEnv();
+
+        const { recipient, outboxRow, originalLastError } = await seedDemoDeadLetterFixture({
+          suffix,
+          slugPrefix: 'dlq-revoked',
+          prefixTag: 'V',
+          recipientEmail: `qa-revoked-${suffix}@example.test`,
+        });
+
+        await handle.db
+          .update(testRecipients)
+          .set({ revokedAt: new Date() })
+          .where(eq(testRecipients.id, recipient.id));
+
+        const { client: resend, sendEmail } = makeResendMock();
+        const worker = createOutboxWorker({
+          db: handle.db,
+          env,
+          resend,
+          logger: makeSilentLogger(),
+        });
+        trackedWorkers.push(worker);
+        const nudgeSpy = vi.spyOn(worker, 'nudge');
+
+        const { app } = await mountApp({
+          env,
+          turnstile: makeTurnstileMock(),
+          resend,
+          outboxWorker: worker,
+        });
+
+        const retryRes = await app.inject({
+          method: 'POST',
+          url: `/v1/admin/outbox/${outboxRow.id}/retry`,
+          headers: { authorization: `Bearer ${env.adminApiKey}` },
+        });
+        expect(retryRes.statusCode).toBe(409);
+        const retryBody = retryRes.json<{ ok: boolean; message: string }>();
+        expect(retryBody.ok).toBe(false);
+        expect(retryBody.message).toContain('revoked');
+        expect(nudgeSpy).not.toHaveBeenCalled();
+        expect(sendEmail).not.toHaveBeenCalled();
+
+        const [persisted] = await handle.db
+          .select()
+          .from(notificationOutbox)
+          .where(eq(notificationOutbox.id, outboxRow.id));
+        expect(persisted?.status).toBe('dead_letter');
+        expect(persisted?.attempts).toBe(5);
+        expect(persisted?.lastError).toBe(originalLastError);
+        expect(persisted?.leasedUntil).toBeNull();
+      });
+
+      it('rejects retrying a demo dead-letter row with 409 when linked test_recipient is expired (expiresAt <= now)', async () => {
+        const suffix = uniqueSuffix();
+        const env = makeTestEnv();
+
+        const { recipient, outboxRow, originalLastError } = await seedDemoDeadLetterFixture({
+          suffix,
+          slugPrefix: 'dlq-expired',
+          prefixTag: 'X',
+          recipientEmail: `qa-expired-${suffix}@example.test`,
+        });
+
+        // Pin expiresAt ahead of wall clock and inject now === expiresAt so this verifies
+        // both exact inclusive expiresAt <= now boundary enforcement and deps.now injection.
+        const expiresAt = new Date(Date.now() + 60_000);
+        const clockNow = () => new Date(expiresAt.getTime());
+
+        await handle.db
+          .update(testRecipients)
+          .set({ expiresAt })
+          .where(eq(testRecipients.id, recipient.id));
+
+        const { client: resend, sendEmail } = makeResendMock();
+        const worker = createOutboxWorker({
+          db: handle.db,
+          env,
+          resend,
+          logger: makeSilentLogger(),
+          now: clockNow,
+        });
+        trackedWorkers.push(worker);
+        const nudgeSpy = vi.spyOn(worker, 'nudge');
+
+        const { app } = await mountApp({
+          env,
+          turnstile: makeTurnstileMock(),
+          resend,
+          outboxWorker: worker,
+          now: clockNow,
+        });
+
+        const retryRes = await app.inject({
+          method: 'POST',
+          url: `/v1/admin/outbox/${outboxRow.id}/retry`,
+          headers: { authorization: `Bearer ${env.adminApiKey}` },
+        });
+        expect(retryRes.statusCode).toBe(409);
+        const retryBody = retryRes.json<{ ok: boolean; message: string }>();
+        expect(retryBody.ok).toBe(false);
+        expect(retryBody.message).toContain('expired');
+        expect(nudgeSpy).not.toHaveBeenCalled();
+        expect(sendEmail).not.toHaveBeenCalled();
+
+        const [persisted] = await handle.db
+          .select()
+          .from(notificationOutbox)
+          .where(eq(notificationOutbox.id, outboxRow.id));
+        expect(persisted?.status).toBe('dead_letter');
+        expect(persisted?.attempts).toBe(5);
+        expect(persisted?.lastError).toBe(originalLastError);
+        expect(persisted?.leasedUntil).toBeNull();
+      });
+
+      it('retries a live dead-letter row end-to-end when ALLOW_LIVE_DELIVERY=true, site is live, and notificationEmail matches', async () => {
+        const suffix = uniqueSuffix();
+        const env = makeProdEnv();
+        expect(env.allowLiveDelivery).toBe(true);
+
+        const ownerEmail = `owner-live-ok-${suffix}@example.test`;
+        const { outboxRow } = await seedLiveDeadLetterFixture({
+          suffix,
+          slugPrefix: 'dlq-live-ok',
+          prefixTag: 'H',
+          notificationEmail: ownerEmail,
+        });
+
+        const { client: resend, sendEmail } = makeResendMock(async () => ({
+          ok: true,
+          messageId: 're_live_retried_success',
+        }));
+        const worker = createOutboxWorker({
+          db: handle.db,
+          env,
+          resend,
+          logger: makeSilentLogger(),
+        });
+        trackedWorkers.push(worker);
+        const nudgeSpy = vi.spyOn(worker, 'nudge');
+
+        const { app } = await mountApp({
+          env,
+          turnstile: makeTurnstileMock(),
+          resend,
+          outboxWorker: worker,
+        });
+
+        const retryRes = await app.inject({
+          method: 'POST',
+          url: `/v1/admin/outbox/${outboxRow.id}/retry`,
+          headers: { authorization: `Bearer ${env.adminApiKey}` },
+        });
+        expect(retryRes.statusCode).toBe(200);
+        const retriedItem = retryRes.json<{ ok: true; item: AdminOutboxItemDto }>().item;
+        expect(retriedItem.id).toBe(outboxRow.id);
+        expect(retriedItem.deliveryMode).toBe('live');
+        expect(retriedItem.recipientEmail).toBe(ownerEmail);
+        expect(retriedItem.status).toBe('pending');
+        expect(retriedItem.attempts).toBe(0);
+        expect(retriedItem.lastError).toBeNull();
+        expect(nudgeSpy).toHaveBeenCalledTimes(1);
+
+        await worker.drainOnce();
+
+        expect(sendEmail).toHaveBeenCalledTimes(1);
+        expect(sendEmail.mock.calls[0]?.[0].idempotencyKey).toBe(outboxRow.id);
+        expect(sendEmail.mock.calls[0]?.[0].to).toBe(ownerEmail);
+
+        const [delivered] = await handle.db
+          .select()
+          .from(notificationOutbox)
+          .where(eq(notificationOutbox.id, outboxRow.id));
+        expect(delivered?.status).toBe('sent');
+        expect(delivered?.attempts).toBe(1);
+        expect(delivered?.providerMessageId).toBe('re_live_retried_success');
+        expect(delivered?.sentAt).toBeInstanceOf(Date);
+        expect(delivered?.lastError).toBeNull();
         expect(worker.hasPendingTimer()).toBe(false);
       });
     });

@@ -34,7 +34,16 @@ export {
 } from './resend.js';
 
 export {
+  DEFAULT_OUTBOX_BACKOFF_MULTIPLIER,
+  DEFAULT_OUTBOX_BASE_BACKOFF_MS,
+  DEFAULT_OUTBOX_BATCH_SIZE,
+  DEFAULT_OUTBOX_JITTER_RATIO,
+  DEFAULT_OUTBOX_LEASE_MS,
+  DEFAULT_OUTBOX_MAX_ATTEMPTS,
+  DEFAULT_OUTBOX_MAX_BACKOFF_MS,
+  computeOutboxRetryBackoffMs,
   createOutboxWorker,
+  type ComputeOutboxRetryBackoffParams,
   type CreateOutboxWorkerOptions,
   type OutboxDrainSummary,
   type OutboxLogger,

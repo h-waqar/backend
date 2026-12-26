@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { and, asc, desc, eq, gt, isNull, or, sql } from 'drizzle-orm';
 import type { FastifyInstance, RouteShorthandOptions } from 'fastify';
 import type { AppDatabase } from '../../db/client.js';
@@ -5,6 +6,7 @@ import {
   notificationOutbox,
   siteOrigins,
   sites,
+  submissions,
   testRecipients,
   type NotificationOutboxRow,
   type SiteOriginRow,
@@ -30,8 +32,12 @@ import {
 
 export interface AdminRoutesDeps {
   db: AppDatabase;
-  env: Pick<AppEnv, 'adminApiKey' | 'rateLimitAdminMax' | 'rateLimitWindowMs'>;
+  env: Pick<
+    AppEnv,
+    'adminApiKey' | 'allowLiveDelivery' | 'rateLimitAdminMax' | 'rateLimitWindowMs'
+  >;
   originRegistry: OriginRegistry;
+  now?: () => Date;
   onOutboxRetry?: () => void;
 }
 
@@ -75,6 +81,11 @@ export function mapPostgresError(err: unknown): MappedHttpError | null {
           return { statusCode: 409, message: 'A site with this reference prefix already exists.' };
         case 'site_origins_origin_uidx':
           return { statusCode: 409, message: 'Origin is already registered.' };
+        case 'notification_outbox_submission_recipient_uidx':
+          return {
+            statusCode: 409,
+            message: 'A notification for this submission and recipient already exists.',
+          };
         default:
           return { statusCode: 409, message: 'Resource already exists.' };
       }
@@ -176,6 +187,19 @@ function serializeOutboxItem(
 }
 
 type DbExecutor = Pick<AppDatabase, 'select'>;
+
+function extractRows(result: unknown): Record<string, unknown>[] {
+  if (Array.isArray(result)) {
+    return result as Record<string, unknown>[];
+  }
+  if (result !== null && typeof result === 'object' && 'rows' in result) {
+    const rows = (result as { rows?: unknown }).rows;
+    if (Array.isArray(rows)) {
+      return rows as Record<string, unknown>[];
+    }
+  }
+  return [];
+}
 
 async function countActiveTestRecipientsForSite(db: DbExecutor, siteId: string): Promise<number> {
   const [row] = await db
@@ -353,6 +377,9 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRoutesDeps)
     const patch = parsed.data;
 
     const txResult = await db.transaction(async (tx) => {
+      const nowDate = deps.now ? deps.now() : new Date();
+      const nowExpr = deps.now ? sql`CAST(${nowDate.toISOString()} AS timestamptz)` : sql`now()`;
+
       const [existing] = await tx
         .select()
         .from(sites)
@@ -379,7 +406,7 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRoutesDeps)
         mode?: 'demo' | 'disabled';
         updatedAt: Date;
       } = {
-        updatedAt: new Date(),
+        updatedAt: nowDate,
       };
 
       if (patch.name !== undefined) updateValues.name = patch.name;
@@ -403,6 +430,93 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRoutesDeps)
         throw new Error('Site update returned no row.');
       }
 
+      let retargetedPendingCount = 0;
+      if (
+        env.allowLiveDelivery &&
+        updated.mode === 'live' &&
+        updated.notificationEmail !== null &&
+        updated.notificationEmail !== existing.notificationEmail
+      ) {
+        const newEmail = updated.notificationEmail;
+        const retargetResult = await tx.execute(sql`
+          WITH candidates AS (
+            SELECT
+              o.id,
+              ROW_NUMBER() OVER (PARTITION BY o.submission_id ORDER BY o.created_at ASC, o.id ASC) AS rn
+            FROM notification_outbox AS o
+            WHERE o.site_id = CAST(${updated.id} AS uuid)
+              AND o.delivery_mode = 'live'
+              AND o.status = 'pending'
+              AND o.recipient_email <> ${newEmail}
+              AND NOT EXISTS (
+                SELECT 1
+                FROM notification_outbox AS conflict_row
+                WHERE conflict_row.submission_id = o.submission_id
+                  AND conflict_row.recipient_email = ${newEmail}
+              )
+          ),
+          locked AS (
+            SELECT o.id
+            FROM notification_outbox AS o
+            INNER JOIN candidates AS c ON c.id = o.id
+            WHERE c.rn = 1
+              AND o.status = 'pending'
+            ORDER BY o.id ASC
+            FOR UPDATE OF o SKIP LOCKED
+          )
+          UPDATE notification_outbox AS target
+          SET
+            recipient_email = ${newEmail},
+            payload = jsonb_set(
+              target.payload,
+              '{resendIdempotencyKey}',
+              to_jsonb(gen_random_uuid()::text),
+              true
+            ),
+            attempts = 0,
+            next_attempt_at = ${nowExpr},
+            last_error = NULL,
+            updated_at = ${nowExpr}
+          FROM locked
+          WHERE target.id = locked.id
+            AND target.status = 'pending'
+          RETURNING target.id
+        `);
+        retargetedPendingCount = extractRows(retargetResult).length;
+
+        // If a pending live row could not be updated in place because a cancelled tombstone
+        // already exists for (submission_id, newEmail), wake it immediately so the worker can
+        // atomically reactivate the cancelled target row without waiting on old backoff.
+        const wokenBlockedResult = await tx.execute(sql`
+          WITH blocked_by_cancelled AS (
+            SELECT o.id
+            FROM notification_outbox AS o
+            WHERE o.site_id = CAST(${updated.id} AS uuid)
+              AND o.delivery_mode = 'live'
+              AND o.status = 'pending'
+              AND o.recipient_email <> ${newEmail}
+              AND EXISTS (
+                SELECT 1
+                FROM notification_outbox AS existing_target
+                WHERE existing_target.submission_id = o.submission_id
+                  AND existing_target.recipient_email = ${newEmail}
+                  AND existing_target.status = 'cancelled'
+              )
+            ORDER BY o.id ASC
+            FOR UPDATE OF o SKIP LOCKED
+          )
+          UPDATE notification_outbox AS target
+          SET
+            next_attempt_at = LEAST(target.next_attempt_at, ${nowExpr}),
+            updated_at = ${nowExpr}
+          FROM blocked_by_cancelled
+          WHERE target.id = blocked_by_cancelled.id
+            AND target.status = 'pending'
+          RETURNING target.id
+        `);
+        retargetedPendingCount += extractRows(wokenBlockedResult).length;
+      }
+
       const [originRows, activeTestRecipientCount] = await Promise.all([
         listOriginsForSite(tx, updated.id),
         countActiveTestRecipientsForSite(tx, updated.id),
@@ -410,6 +524,7 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRoutesDeps)
 
       return {
         kind: 'ok' as const,
+        retargetedPendingCount,
         site: serializeSite(
           updated,
           originRows.map(serializeOriginSummary),
@@ -423,6 +538,22 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRoutesDeps)
     }
     if (txResult.kind === 'bad_request') {
       return reply.code(400).send({ ok: false, message: txResult.message });
+    }
+
+    if (txResult.retargetedPendingCount > 0) {
+      request.log.info(
+        {
+          siteId: txResult.site.id,
+          siteSlug: txResult.site.slug,
+          retargetedPendingCount: txResult.retargetedPendingCount,
+        },
+        'Retargeted pending live outbox notifications after site notification email update',
+      );
+      try {
+        onOutboxRetry?.();
+      } catch (err) {
+        request.log.warn({ err }, 'onOutboxRetry callback failed');
+      }
     }
 
     return {
@@ -692,22 +823,48 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRoutesDeps)
     }
 
     const txResult = await db.transaction(async (tx) => {
-      const [existing] = await tx
-        .select()
+      const nowExpr = deps.now ? sql`CAST(${deps.now().toISOString()} AS timestamptz)` : sql`now()`;
+
+      const [outboxMeta] = await tx
+        .select({
+          siteId: notificationOutbox.siteId,
+          submissionId: notificationOutbox.submissionId,
+        })
         .from(notificationOutbox)
         .where(eq(notificationOutbox.id, params.data.id))
-        .for('update');
+        .limit(1);
 
-      if (!existing) {
+      if (!outboxMeta) {
         return { kind: 'not_found' as const };
       }
 
+      // Strict global lock order: sites (FOR SHARE) -> notification_outbox (id ASC FOR UPDATE).
       const [siteRow] = await tx
-        .select({ id: sites.id, slug: sites.slug, mode: sites.mode })
+        .select({
+          id: sites.id,
+          slug: sites.slug,
+          mode: sites.mode,
+          notificationEmail: sites.notificationEmail,
+        })
         .from(sites)
-        .where(eq(sites.id, existing.siteId));
+        .where(eq(sites.id, outboxMeta.siteId))
+        .limit(1)
+        .for('share');
 
       if (!siteRow) {
+        return { kind: 'not_found' as const };
+      }
+
+      const lockedSubmissionOutboxRows = await tx
+        .select()
+        .from(notificationOutbox)
+        .where(eq(notificationOutbox.submissionId, outboxMeta.submissionId))
+        .orderBy(asc(notificationOutbox.id))
+        .for('update');
+
+      const existing = lockedSubmissionOutboxRows.find((row) => row.id === params.data.id);
+
+      if (!existing) {
         return { kind: 'not_found' as const };
       }
 
@@ -725,15 +882,164 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRoutesDeps)
         };
       }
 
+      let retargetEmail: string | null = null;
+      let cancelledTargetRow: NotificationOutboxRow | null = null;
+
+      if (existing.deliveryMode === 'live') {
+        if (!env.allowLiveDelivery) {
+          return {
+            kind: 'conflict' as const,
+            message: 'Cannot retry live outbox item while ALLOW_LIVE_DELIVERY is false.',
+          };
+        }
+        if (siteRow.mode !== 'live') {
+          return {
+            kind: 'conflict' as const,
+            message: 'Cannot retry live outbox item while site is not in live mode.',
+          };
+        }
+        if (!siteRow.notificationEmail) {
+          return {
+            kind: 'conflict' as const,
+            message: 'Cannot retry live outbox item without a configured site notificationEmail.',
+          };
+        }
+        if (siteRow.notificationEmail !== existing.recipientEmail) {
+          const conflicting = lockedSubmissionOutboxRows.find(
+            (row) => row.id !== existing.id && row.recipientEmail === siteRow.notificationEmail,
+          );
+
+          if (conflicting) {
+            if (conflicting.status === 'cancelled') {
+              cancelledTargetRow = conflicting;
+            } else {
+              return {
+                kind: 'conflict' as const,
+                message:
+                  'Cannot retry live outbox item because a notification for the current site notificationEmail already exists for this submission.',
+              };
+            }
+          }
+
+          retargetEmail = siteRow.notificationEmail;
+        }
+      } else {
+        if (!existing.testRecipientId) {
+          return {
+            kind: 'conflict' as const,
+            message: 'Cannot retry demo outbox item without a linked test recipient.',
+          };
+        }
+
+        const [recipient] = await tx
+          .select({
+            id: testRecipients.id,
+            siteId: testRecipients.siteId,
+            email: testRecipients.email,
+            revokedAt: testRecipients.revokedAt,
+            isExpired: sql<boolean>`${testRecipients.expiresAt} IS NOT NULL AND ${testRecipients.expiresAt} <= ${nowExpr}`,
+          })
+          .from(testRecipients)
+          .where(eq(testRecipients.id, existing.testRecipientId))
+          .limit(1);
+
+        if (
+          !recipient ||
+          recipient.siteId !== existing.siteId ||
+          recipient.email !== existing.recipientEmail
+        ) {
+          return {
+            kind: 'conflict' as const,
+            message:
+              'Cannot retry demo outbox item because the linked test recipient no longer matches.',
+          };
+        }
+
+        if (recipient.revokedAt !== null) {
+          return {
+            kind: 'conflict' as const,
+            message: 'Cannot retry demo outbox item because the test recipient has been revoked.',
+          };
+        }
+
+        if (recipient.isExpired) {
+          return {
+            kind: 'conflict' as const,
+            message: 'Cannot retry demo outbox item because the test recipient has expired.',
+          };
+        }
+      }
+
+      const [submissionRow] = await tx
+        .select({ id: submissions.id })
+        .from(submissions)
+        .where(eq(submissions.id, existing.submissionId))
+        .limit(1);
+
+      if (!submissionRow) {
+        return {
+          kind: 'conflict' as const,
+          message: 'Cannot retry outbox item because the referenced submission no longer exists.',
+        };
+      }
+
+      const retargetedIdempotencyKey = retargetEmail !== null ? crypto.randomUUID() : null;
+
+      if (cancelledTargetRow !== null && retargetedIdempotencyKey !== null) {
+        await tx
+          .update(notificationOutbox)
+          .set({
+            status: 'cancelled',
+            leasedUntil: null,
+            lastError:
+              'Superseded by reactivated outbox notification for current site notification email.',
+            updatedAt: nowExpr,
+          })
+          .where(eq(notificationOutbox.id, existing.id));
+
+        const [reactivated] = await tx
+          .update(notificationOutbox)
+          .set({
+            status: 'pending',
+            payload: sql`jsonb_set(${notificationOutbox.payload}, '{resendIdempotencyKey}', to_jsonb(CAST(${retargetedIdempotencyKey} AS text)), true)`,
+            attempts: 0,
+            nextAttemptAt: nowExpr,
+            leasedUntil: null,
+            lastError: null,
+            updatedAt: nowExpr,
+          })
+          .where(eq(notificationOutbox.id, cancelledTargetRow.id))
+          .returning();
+
+        if (!reactivated) {
+          throw new Error('Outbox reactivation update returned no row.');
+        }
+
+        return {
+          kind: 'ok' as const,
+          item: serializeOutboxItem(
+            reactivated,
+            siteRow.slug,
+            extractReferenceIdFromPayload(reactivated.payload),
+          ),
+        };
+      }
+
       const [updated] = await tx
         .update(notificationOutbox)
         .set({
+          ...(retargetEmail !== null && retargetedIdempotencyKey !== null
+            ? {
+                recipientEmail: retargetEmail,
+                payload: sql`jsonb_set(${notificationOutbox.payload}, '{resendIdempotencyKey}', to_jsonb(CAST(${retargetedIdempotencyKey} AS text)), true)`,
+              }
+            : {}),
           status: 'pending',
           attempts: 0,
-          nextAttemptAt: sql`now()`,
+          nextAttemptAt: nowExpr,
           leasedUntil: null,
           lastError: null,
-          updatedAt: sql`now()`,
+          updatedAt: nowExpr,
         })
         .where(eq(notificationOutbox.id, existing.id))
         .returning();
