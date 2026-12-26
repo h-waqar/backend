@@ -1,4 +1,5 @@
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import crypto from 'node:crypto';
+import { and, asc, eq, inArray, sql } from 'drizzle-orm';
 import type { AppDatabase } from '../../db/client.js';
 import {
   notificationOutbox,
@@ -22,6 +23,9 @@ export const DEFAULT_OUTBOX_JITTER_RATIO = 0.15;
 const MAX_WAKE_DELAY_MS = 3_600_000;
 const MIN_WAKE_DELAY_MS = 50;
 const MAX_ERROR_LENGTH = 500;
+const MAX_PRE_SEND_RETARGET_ROUNDS = 3;
+
+type DbTx = Pick<AppDatabase, 'select' | 'update' | 'execute'>;
 
 export interface ComputeOutboxRetryBackoffParams {
   attempts: number;
@@ -130,6 +134,7 @@ interface ClaimedOutboxRow {
   deliveryMode: DeliveryMode;
   testRecipientId: string | null;
   recipientEmail: string;
+  resendIdempotencyKey: string;
   attempts: number;
   maxAttempts: number;
   leasedUntilText: string;
@@ -138,6 +143,19 @@ interface ClaimedOutboxRow {
 }
 
 type OutboxRowOutcome = 'sent' | 'retried' | 'dead_letter' | 'cancelled' | 'lease_lost';
+
+function extractResendIdempotencyKey(payload: unknown, fallbackOutboxId: string): string {
+  if (payload !== null && typeof payload === 'object' && !Array.isArray(payload)) {
+    const candidate = (payload as Record<string, unknown>).resendIdempotencyKey;
+    if (typeof candidate === 'string') {
+      const trimmed = candidate.trim();
+      if (trimmed.length >= 1 && trimmed.length <= 256) {
+        return trimmed;
+      }
+    }
+  }
+  return fallbackOutboxId;
+}
 
 function extractRows(result: unknown): Record<string, unknown>[] {
   if (Array.isArray(result)) {
@@ -174,8 +192,10 @@ function mapClaimedRow(
       ? raw.leased_until.getTime()
       : Date.parse(leasedUntilText);
 
+  const id = String(raw.id);
+
   return {
-    id: String(raw.id),
+    id,
     siteId: String(raw.site_id),
     submissionId: String(raw.submission_id),
     deliveryMode,
@@ -184,6 +204,7 @@ function mapClaimedRow(
         ? raw.test_recipient_id
         : null,
     recipientEmail: String(raw.recipient_email),
+    resendIdempotencyKey: extractResendIdempotencyKey(raw.payload, id),
     attempts: Number(raw.attempts ?? 0),
     maxAttempts: Number(raw.max_attempts ?? DEFAULT_OUTBOX_MAX_ATTEMPTS),
     leasedUntilText,
@@ -313,6 +334,7 @@ export function createOutboxWorker(options: CreateOutboxWorkerOptions): OutboxWo
     return and(
       eq(notificationOutbox.id, row.id),
       eq(notificationOutbox.status, 'processing'),
+      eq(notificationOutbox.recipientEmail, row.recipientEmail),
       sql`${notificationOutbox.leasedUntil} = CAST(${row.leasedUntilText} AS timestamptz)`,
     );
   }
@@ -403,11 +425,12 @@ export function createOutboxWorker(options: CreateOutboxWorkerOptions): OutboxWo
   }
 
   async function cancelClaimedRow(
+    executor: DbTx,
     row: ClaimedOutboxRow,
     reason: string,
   ): Promise<'cancelled' | 'lease_lost'> {
     const nowExpr = sqlNow();
-    const updated = await db
+    const updated = await executor
       .update(notificationOutbox)
       .set({
         status: 'cancelled',
@@ -436,229 +459,505 @@ export function createOutboxWorker(options: CreateOutboxWorkerOptions): OutboxWo
     return 'cancelled';
   }
 
-  async function processClaimedRow(row: ClaimedOutboxRow): Promise<OutboxRowOutcome> {
-    if (isLeaseExpired(row)) {
-      logLeaseExpired(row);
-      return 'lease_lost';
-    }
-
-    const [site] = await db.select().from(sites).where(eq(sites.id, row.siteId)).limit(1);
-
-    if (!site) {
-      return await cancelClaimedRow(row, 'Site no longer exists.');
-    }
-
-    if (site.mode === 'disabled') {
-      return await cancelClaimedRow(row, 'Site is disabled.');
-    }
-
-    if (row.deliveryMode === 'live') {
-      if (!env.allowLiveDelivery) {
-        return await cancelClaimedRow(row, 'Live email delivery is disabled in this environment.');
-      }
-      if (site.mode !== 'live') {
-        return await cancelClaimedRow(row, 'Site is no longer in live mode.');
-      }
-      if (!site.notificationEmail || site.notificationEmail !== row.recipientEmail) {
-        return await cancelClaimedRow(
-          row,
-          'Site notification email no longer matches outbox recipient.',
-        );
-      }
-    } else {
-      if (!row.testRecipientId) {
-        return await cancelClaimedRow(row, 'Demo outbox row is missing test recipient.');
-      }
-
-      const [recipient] = await db
-        .select()
-        .from(testRecipients)
-        .where(eq(testRecipients.id, row.testRecipientId))
-        .limit(1);
-
-      if (!recipient) {
-        return await cancelClaimedRow(row, 'Demo test recipient no longer exists.');
-      }
-
-      if (recipient.siteId !== row.siteId || recipient.email !== row.recipientEmail) {
-        return await cancelClaimedRow(row, 'Demo test recipient does not match outbox target.');
-      }
-
-      if (recipient.revokedAt !== null) {
-        return await cancelClaimedRow(row, 'Demo test recipient was revoked.');
-      }
-
-      if (recipient.expiresAt !== null && recipient.expiresAt.getTime() <= now().getTime()) {
-        return await cancelClaimedRow(row, 'Demo test recipient has expired.');
-      }
-    }
-
-    const [submission] = await db
-      .select()
-      .from(submissions)
-      .where(eq(submissions.id, row.submissionId))
-      .limit(1);
-
-    if (!submission) {
-      return await cancelClaimedRow(row, 'Submission record no longer exists.');
-    }
-
-    const rendered = renderSubmissionEmail({
-      fromName: env.resendFromName,
-      fromEmail: env.resendFromEmail,
-      deliveryMode: row.deliveryMode,
-      siteName: site.name,
-      siteSlug: site.slug,
-      timezone: site.timezone,
-      referenceId: submission.referenceId,
-      formType: submission.formType,
-      customerName: submission.customerName,
-      customerContact: submission.customerContact,
-      customerEmail: submission.customerEmail,
-      notes: submission.notes,
-      sourceUrl: submission.sourceUrl,
-      payload: submission.payload,
-      submittedAt: submission.createdAt,
-    });
-
-    if (isLeaseExpired(row)) {
-      logLeaseExpired(row);
-      return 'lease_lost';
-    }
-
-    let sendResult: ResendSendResult;
-    try {
-      sendResult = await resend.sendEmail({
-        idempotencyKey: row.id,
-        from: rendered.from,
-        to: row.recipientEmail,
-        replyTo: rendered.replyTo,
-        subject: rendered.subject,
-        text: rendered.text,
-        html: rendered.html,
-      });
-    } catch {
-      sendResult = {
-        ok: false,
-        retryable: true,
-        error: 'Unexpected error while invoking Resend client.',
-      };
-    }
-
+  async function releaseClaimedRowForRetry(
+    executor: DbTx,
+    row: ClaimedOutboxRow,
+  ): Promise<'retried' | 'lease_lost'> {
     const nowExpr = sqlNow();
-    const nextAttempts = Math.min(row.attempts + 1, row.maxAttempts);
-
-    if (sendResult.ok) {
-      const updated = await db
-        .update(notificationOutbox)
-        .set({
-          status: 'sent',
-          attempts: nextAttempts,
-          sentAt: nowExpr,
-          providerMessageId: sendResult.messageId,
-          leasedUntil: null,
-          lastError: null,
-          updatedAt: nowExpr,
-        })
-        .where(fencedLeaseCondition(row))
-        .returning({ id: notificationOutbox.id });
-
-      if (updated.length === 0) {
-        logLeaseLost(row, 'sent');
-        return 'lease_lost';
-      }
-
-      logger.info(
-        {
-          outboxId: row.id,
-          siteId: row.siteId,
-          submissionId: row.submissionId,
-          deliveryMode: row.deliveryMode,
-          attempts: nextAttempts,
-          providerMessageId: sendResult.messageId,
-        },
-        'Delivered outbox email notification',
-      );
-      return 'sent';
-    }
-
-    if (sendResult.retryable && row.attempts + 1 < row.maxAttempts) {
-      const backoffMs = computeOutboxRetryBackoffMs({
-        attempts: row.attempts,
-        baseBackoffMs,
-        backoffMultiplier,
-        maxBackoffMs,
-        jitterRatio,
-        retryAfterMs: sendResult.retryAfterMs,
-        random,
-      });
-
-      const updated = await db
-        .update(notificationOutbox)
-        .set({
-          status: 'pending',
-          attempts: row.attempts + 1,
-          nextAttemptAt: sql`${nowExpr} + (CAST(${backoffMs} AS double precision) * interval '1 millisecond')`,
-          leasedUntil: null,
-          lastError: truncateError(sendResult.error),
-          updatedAt: nowExpr,
-        })
-        .where(fencedLeaseCondition(row))
-        .returning({ id: notificationOutbox.id });
-
-      if (updated.length === 0) {
-        logLeaseLost(row, 'pending');
-        return 'lease_lost';
-      }
-
-      logger.warn(
-        {
-          outboxId: row.id,
-          siteId: row.siteId,
-          submissionId: row.submissionId,
-          deliveryMode: row.deliveryMode,
-          attempts: row.attempts + 1,
-          maxAttempts: row.maxAttempts,
-          statusCode: sendResult.statusCode,
-          backoffMs,
-        },
-        'Outbox delivery failed with retryable error; scheduled retry',
-      );
-      return 'retried';
-    }
-
-    const finalAttempts = sendResult.retryable ? row.maxAttempts : nextAttempts;
-    const updated = await db
+    const updated = await executor
       .update(notificationOutbox)
       .set({
-        status: 'dead_letter',
-        attempts: finalAttempts,
+        status: 'pending',
+        nextAttemptAt: nowExpr,
         leasedUntil: null,
-        lastError: truncateError(sendResult.error),
         updatedAt: nowExpr,
       })
       .where(fencedLeaseCondition(row))
       .returning({ id: notificationOutbox.id });
 
     if (updated.length === 0) {
-      logLeaseLost(row, 'dead_letter');
+      logLeaseLost(row, 'pending');
       return 'lease_lost';
     }
 
-    logger.error(
-      {
-        outboxId: row.id,
-        siteId: row.siteId,
-        submissionId: row.submissionId,
-        deliveryMode: row.deliveryMode,
-        attempts: finalAttempts,
-        maxAttempts: row.maxAttempts,
-        statusCode: sendResult.statusCode,
-        retryable: sendResult.retryable,
-      },
-      'Outbox delivery permanently failed; moved to dead_letter',
-    );
-    return 'dead_letter';
+    pendingNudge = true;
+    return 'retried';
+  }
+
+  async function validateDemoRecipient(
+    executor: DbTx,
+    row: ClaimedOutboxRow,
+  ): Promise<string | null> {
+    if (!row.testRecipientId) {
+      return 'Demo outbox row is missing test recipient.';
+    }
+
+    const [recipient] = await executor
+      .select()
+      .from(testRecipients)
+      .where(eq(testRecipients.id, row.testRecipientId))
+      .limit(1);
+
+    if (!recipient) {
+      return 'Demo test recipient no longer exists.';
+    }
+
+    if (recipient.siteId !== row.siteId || recipient.email !== row.recipientEmail) {
+      return 'Demo test recipient does not match outbox target.';
+    }
+
+    if (recipient.revokedAt !== null) {
+      return 'Demo test recipient was revoked.';
+    }
+
+    if (recipient.expiresAt !== null && recipient.expiresAt.getTime() <= now().getTime()) {
+      return 'Demo test recipient has expired.';
+    }
+
+    return null;
+  }
+
+  async function retargetClaimedLiveRow(
+    row: ClaimedOutboxRow,
+  ): Promise<
+    | { kind: 'retargeted'; row: ClaimedOutboxRow }
+    | { kind: 'done'; outcome: 'cancelled' | 'lease_lost' }
+  > {
+    const nowExpr = sqlNow();
+    const nextIdempotencyKey = crypto.randomUUID();
+
+    return await db.transaction(async (tx) => {
+      // Strict global lock order: sites (FOR SHARE) -> notification_outbox (id ASC FOR UPDATE).
+      const [site] = await tx
+        .select({
+          id: sites.id,
+          mode: sites.mode,
+          notificationEmail: sites.notificationEmail,
+        })
+        .from(sites)
+        .where(eq(sites.id, row.siteId))
+        .limit(1)
+        .for('share');
+
+      if (!site) {
+        return {
+          kind: 'done' as const,
+          outcome: await cancelClaimedRow(tx, row, 'Site no longer exists.'),
+        };
+      }
+      if (site.mode === 'disabled') {
+        return {
+          kind: 'done' as const,
+          outcome: await cancelClaimedRow(tx, row, 'Site is disabled.'),
+        };
+      }
+      if (!env.allowLiveDelivery) {
+        return {
+          kind: 'done' as const,
+          outcome: await cancelClaimedRow(
+            tx,
+            row,
+            'Live email delivery is disabled in this environment.',
+          ),
+        };
+      }
+      if (site.mode !== 'live') {
+        return {
+          kind: 'done' as const,
+          outcome: await cancelClaimedRow(tx, row, 'Site is no longer in live mode.'),
+        };
+      }
+      if (!site.notificationEmail) {
+        return {
+          kind: 'done' as const,
+          outcome: await cancelClaimedRow(tx, row, 'Site notification email is not configured.'),
+        };
+      }
+
+      const lockedRows = await tx
+        .select({
+          id: notificationOutbox.id,
+          status: notificationOutbox.status,
+          recipientEmail: notificationOutbox.recipientEmail,
+          leaseMatches: sql<boolean>`${notificationOutbox.leasedUntil} = CAST(${row.leasedUntilText} AS timestamptz)`,
+        })
+        .from(notificationOutbox)
+        .where(eq(notificationOutbox.submissionId, row.submissionId))
+        .orderBy(asc(notificationOutbox.id))
+        .for('update');
+
+      const current = lockedRows.find((r) => r.id === row.id);
+      if (
+        !current ||
+        current.status !== 'processing' ||
+        current.recipientEmail !== row.recipientEmail ||
+        !current.leaseMatches
+      ) {
+        logLeaseLost(row, 'processing');
+        return { kind: 'done' as const, outcome: 'lease_lost' as const };
+      }
+
+      const effectiveTargetEmail = site.notificationEmail;
+      if (effectiveTargetEmail === row.recipientEmail) {
+        return { kind: 'retargeted' as const, row };
+      }
+
+      const conflicting = lockedRows.find(
+        (r) => r.id !== row.id && r.recipientEmail === effectiveTargetEmail,
+      );
+
+      if (!conflicting) {
+        const updated = await tx
+          .update(notificationOutbox)
+          .set({
+            recipientEmail: effectiveTargetEmail,
+            payload: sql`jsonb_set(${notificationOutbox.payload}, '{resendIdempotencyKey}', to_jsonb(CAST(${nextIdempotencyKey} AS text)), true)`,
+            attempts: 0,
+            lastError: null,
+            updatedAt: nowExpr,
+          })
+          .where(fencedLeaseCondition(row))
+          .returning({ id: notificationOutbox.id });
+
+        if (updated.length === 0) {
+          logLeaseLost(row, 'processing');
+          return { kind: 'done' as const, outcome: 'lease_lost' as const };
+        }
+
+        logger.info(
+          {
+            outboxId: row.id,
+            siteId: row.siteId,
+            submissionId: row.submissionId,
+            deliveryMode: row.deliveryMode,
+          },
+          'Retargeted live outbox notification to current site notification email',
+        );
+
+        return {
+          kind: 'retargeted' as const,
+          row: {
+            ...row,
+            recipientEmail: effectiveTargetEmail,
+            resendIdempotencyKey: nextIdempotencyKey,
+            attempts: 0,
+          },
+        };
+      }
+
+      if (conflicting.status === 'cancelled') {
+        const outcome = await cancelClaimedRow(
+          tx,
+          row,
+          'Superseded by reactivated outbox notification for current site notification email.',
+        );
+        if (outcome === 'lease_lost') {
+          return { kind: 'done' as const, outcome: 'lease_lost' as const };
+        }
+
+        await tx
+          .update(notificationOutbox)
+          .set({
+            status: 'pending',
+            payload: sql`jsonb_set(${notificationOutbox.payload}, '{resendIdempotencyKey}', to_jsonb(CAST(${nextIdempotencyKey} AS text)), true)`,
+            attempts: 0,
+            nextAttemptAt: nowExpr,
+            leasedUntil: null,
+            lastError: null,
+            updatedAt: nowExpr,
+          })
+          .where(eq(notificationOutbox.id, conflicting.id));
+
+        pendingNudge = true;
+        logger.info(
+          {
+            outboxId: conflicting.id,
+            supersededOutboxId: row.id,
+            siteId: row.siteId,
+            submissionId: row.submissionId,
+            deliveryMode: row.deliveryMode,
+          },
+          'Reactivated cancelled live outbox notification for current site notification email',
+        );
+        return { kind: 'done' as const, outcome };
+      }
+
+      const outcome = await cancelClaimedRow(
+        tx,
+        row,
+        'Superseded by existing outbox notification for current site notification email.',
+      );
+      return { kind: 'done' as const, outcome };
+    });
+  }
+
+  async function processClaimedRow(row: ClaimedOutboxRow): Promise<OutboxRowOutcome> {
+    let activeRow = row;
+
+    for (let round = 0; round < MAX_PRE_SEND_RETARGET_ROUNDS; round += 1) {
+      if (isLeaseExpired(activeRow)) {
+        logLeaseExpired(activeRow);
+        return 'lease_lost';
+      }
+
+      // Hold ONLY `sites FOR SHARE` (zero lock on `notification_outbox` before outcome write)
+      // across pre-send validation, Resend HTTP delivery, and fenced outcome persistence.
+      // This serializes `PATCH /v1/admin/sites/:slug` (`sites FOR UPDATE`) so an email to an
+      // old address can never be initiated after PATCH succeeds, while leaving lease reclaim,
+      // concurrent workers, and form ingestion (`sites FOR SHARE`) completely unblocked.
+      const attemptResult = await db.transaction(
+        async (
+          tx,
+        ): Promise<{ kind: 'done'; outcome: OutboxRowOutcome } | { kind: 'needs_retarget' }> => {
+          const [site] = await tx
+            .select()
+            .from(sites)
+            .where(eq(sites.id, activeRow.siteId))
+            .limit(1)
+            .for('share');
+
+          if (!site) {
+            return {
+              kind: 'done',
+              outcome: await cancelClaimedRow(tx, activeRow, 'Site no longer exists.'),
+            };
+          }
+
+          if (site.mode === 'disabled') {
+            return {
+              kind: 'done',
+              outcome: await cancelClaimedRow(tx, activeRow, 'Site is disabled.'),
+            };
+          }
+
+          if (activeRow.deliveryMode === 'live') {
+            if (!env.allowLiveDelivery) {
+              return {
+                kind: 'done',
+                outcome: await cancelClaimedRow(
+                  tx,
+                  activeRow,
+                  'Live email delivery is disabled in this environment.',
+                ),
+              };
+            }
+            if (site.mode !== 'live') {
+              return {
+                kind: 'done',
+                outcome: await cancelClaimedRow(tx, activeRow, 'Site is no longer in live mode.'),
+              };
+            }
+            if (!site.notificationEmail) {
+              return {
+                kind: 'done',
+                outcome: await cancelClaimedRow(
+                  tx,
+                  activeRow,
+                  'Site notification email is not configured.',
+                ),
+              };
+            }
+            if (site.notificationEmail !== activeRow.recipientEmail) {
+              // Exit transaction before calling Resend so the new recipient and fresh Resend
+              // Idempotency-Key are committed durably to Postgres before external HTTP I/O.
+              return { kind: 'needs_retarget' };
+            }
+          } else {
+            const demoFailure = await validateDemoRecipient(tx, activeRow);
+            if (demoFailure !== null) {
+              return {
+                kind: 'done',
+                outcome: await cancelClaimedRow(tx, activeRow, demoFailure),
+              };
+            }
+          }
+
+          const [submission] = await tx
+            .select()
+            .from(submissions)
+            .where(eq(submissions.id, activeRow.submissionId))
+            .limit(1);
+
+          if (!submission) {
+            return {
+              kind: 'done',
+              outcome: await cancelClaimedRow(tx, activeRow, 'Submission record no longer exists.'),
+            };
+          }
+
+          const rendered = renderSubmissionEmail({
+            fromName: env.resendFromName,
+            fromEmail: env.resendFromEmail,
+            deliveryMode: activeRow.deliveryMode,
+            siteName: site.name,
+            siteSlug: site.slug,
+            timezone: site.timezone,
+            referenceId: submission.referenceId,
+            formType: submission.formType,
+            customerName: submission.customerName,
+            customerContact: submission.customerContact,
+            customerEmail: submission.customerEmail,
+            notes: submission.notes,
+            sourceUrl: submission.sourceUrl,
+            payload: submission.payload,
+            submittedAt: submission.createdAt,
+          });
+
+          if (isLeaseExpired(activeRow)) {
+            logLeaseExpired(activeRow);
+            return { kind: 'done', outcome: 'lease_lost' };
+          }
+
+          let sendResult: ResendSendResult;
+          try {
+            sendResult = await resend.sendEmail({
+              idempotencyKey: activeRow.resendIdempotencyKey,
+              from: rendered.from,
+              to: activeRow.recipientEmail,
+              replyTo: rendered.replyTo,
+              subject: rendered.subject,
+              text: rendered.text,
+              html: rendered.html,
+            });
+          } catch {
+            sendResult = {
+              ok: false,
+              retryable: true,
+              error: 'Unexpected error while invoking Resend client.',
+            };
+          }
+
+          const nowExpr = sqlNow();
+          const nextAttempts = Math.min(activeRow.attempts + 1, activeRow.maxAttempts);
+
+          if (sendResult.ok) {
+            const updated = await tx
+              .update(notificationOutbox)
+              .set({
+                status: 'sent',
+                attempts: nextAttempts,
+                sentAt: nowExpr,
+                providerMessageId: sendResult.messageId,
+                leasedUntil: null,
+                lastError: null,
+                updatedAt: nowExpr,
+              })
+              .where(fencedLeaseCondition(activeRow))
+              .returning({ id: notificationOutbox.id });
+
+            if (updated.length === 0) {
+              logLeaseLost(activeRow, 'sent');
+              return { kind: 'done', outcome: 'lease_lost' };
+            }
+
+            logger.info(
+              {
+                outboxId: activeRow.id,
+                siteId: activeRow.siteId,
+                submissionId: activeRow.submissionId,
+                deliveryMode: activeRow.deliveryMode,
+                attempts: nextAttempts,
+                providerMessageId: sendResult.messageId,
+              },
+              'Delivered outbox email notification',
+            );
+            return { kind: 'done', outcome: 'sent' };
+          }
+
+          if (sendResult.retryable && activeRow.attempts + 1 < activeRow.maxAttempts) {
+            const backoffMs = computeOutboxRetryBackoffMs({
+              attempts: activeRow.attempts,
+              baseBackoffMs,
+              backoffMultiplier,
+              maxBackoffMs,
+              jitterRatio,
+              retryAfterMs: sendResult.retryAfterMs,
+              random,
+            });
+
+            const updated = await tx
+              .update(notificationOutbox)
+              .set({
+                status: 'pending',
+                attempts: activeRow.attempts + 1,
+                nextAttemptAt: sql`${nowExpr} + (CAST(${backoffMs} AS double precision) * interval '1 millisecond')`,
+                leasedUntil: null,
+                lastError: truncateError(sendResult.error),
+                updatedAt: nowExpr,
+              })
+              .where(fencedLeaseCondition(activeRow))
+              .returning({ id: notificationOutbox.id });
+
+            if (updated.length === 0) {
+              logLeaseLost(activeRow, 'pending');
+              return { kind: 'done', outcome: 'lease_lost' };
+            }
+
+            logger.warn(
+              {
+                outboxId: activeRow.id,
+                siteId: activeRow.siteId,
+                submissionId: activeRow.submissionId,
+                deliveryMode: activeRow.deliveryMode,
+                attempts: activeRow.attempts + 1,
+                maxAttempts: activeRow.maxAttempts,
+                statusCode: sendResult.statusCode,
+                backoffMs,
+              },
+              'Outbox delivery failed with retryable error; scheduled retry',
+            );
+            return { kind: 'done', outcome: 'retried' };
+          }
+
+          const finalAttempts = sendResult.retryable ? activeRow.maxAttempts : nextAttempts;
+          const updated = await tx
+            .update(notificationOutbox)
+            .set({
+              status: 'dead_letter',
+              attempts: finalAttempts,
+              leasedUntil: null,
+              lastError: truncateError(sendResult.error),
+              updatedAt: nowExpr,
+            })
+            .where(fencedLeaseCondition(activeRow))
+            .returning({ id: notificationOutbox.id });
+
+          if (updated.length === 0) {
+            logLeaseLost(activeRow, 'dead_letter');
+            return { kind: 'done', outcome: 'lease_lost' };
+          }
+
+          logger.error(
+            {
+              outboxId: activeRow.id,
+              siteId: activeRow.siteId,
+              submissionId: activeRow.submissionId,
+              deliveryMode: activeRow.deliveryMode,
+              attempts: finalAttempts,
+              maxAttempts: activeRow.maxAttempts,
+              statusCode: sendResult.statusCode,
+              retryable: sendResult.retryable,
+            },
+            'Outbox delivery permanently failed; moved to dead_letter',
+          );
+          return { kind: 'done', outcome: 'dead_letter' };
+        },
+      );
+
+      if (attemptResult.kind === 'done') {
+        return attemptResult.outcome;
+      }
+
+      const retargeted = await retargetClaimedLiveRow(activeRow);
+      if (retargeted.kind === 'done') {
+        return retargeted.outcome;
+      }
+      activeRow = retargeted.row;
+    }
+
+    // Bounded retries exhausted under rapid concurrent rotations; release immediately
+    // back to pending without cancelling or sending to a stale recipient.
+    return await releaseClaimedRowForRetry(db, activeRow);
   }
 
   async function scheduleNextWake(): Promise<void> {

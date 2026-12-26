@@ -371,7 +371,12 @@ export function createFormSubmissionHandler(
     let txOutcome: TxOutcome;
     try {
       txOutcome = await db.transaction(async (tx): Promise<TxOutcome> => {
-        const [currentSite] = await tx.select().from(sites).where(eq(sites.id, site.id)).limit(1);
+        const [currentSite] = await tx
+          .select()
+          .from(sites)
+          .where(eq(sites.id, site.id))
+          .limit(1)
+          .for('share');
 
         if (
           !currentSite ||

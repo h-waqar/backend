@@ -3435,11 +3435,14 @@ describe.skipIf(!TEST_DATABASE_URL)(
         );
       });
 
-      it('cancels queued live outbox row on pre-send re-check when sites.notificationEmail rotates before delivery', async () => {
+      it('retargets pending and retrying live outbox rows to new notificationEmail on PATCH, keeps dead-letter recoverable, and never sends to old address', async () => {
         const suffix = uniqueSuffix();
         const origin = `https://rotate-email-${suffix}.example.test`;
         const oldOwnerEmail = `old-owner-${suffix}@example.test`;
         const newOwnerEmail = `new-owner-${suffix}@example.test`;
+
+        const fixedNow = new Date('2026-06-15T12:00:00.000Z');
+        const now = () => fixedNow;
 
         const { site } = await createSiteFixture({
           slug: `rotate-${suffix}`,
@@ -3448,32 +3451,136 @@ describe.skipIf(!TEST_DATABASE_URL)(
           origin,
           mode: 'live',
           notificationEmail: oldOwnerEmail,
-          liveEnabledAt: new Date(),
+          liveEnabledAt: fixedNow,
         });
 
-        const prodEnv = makeProdEnv();
+        const prodEnv = makeProdEnv({ SUBMISSION_DEDUP_WINDOW_MS: '0' });
         const { verifier } = makeTurnstileMock();
         const { client: resend, sendEmail } = makeResendMock();
+
+        const worker = trackWorker(
+          createOutboxWorker({
+            db: handle.db,
+            env: prodEnv,
+            resend,
+            logger: makeSilentLogger(),
+            now,
+          }),
+        );
+        const nudgeSpy = vi.spyOn(worker, 'nudge').mockImplementation(() => {});
+
         const { app } = await mountApp({
           env: prodEnv,
           turnstile: verifier,
           resend,
-          outboxWorker: makeNoopWorker(),
+          outboxWorker: worker,
+          now,
         });
 
+        // 1. Fresh pending live row (attempts = 0) via form submission
         const submitRes = await app.inject({
           method: 'POST',
           url: `/v1/forms/${site.slug}/submissions`,
           headers: {
             origin,
             'content-type': 'application/json',
-            'idempotency-key': `idem-rotate-${suffix}`,
+            'idempotency-key': `idem-rotate-pending-${suffix}`,
           },
-          payload: validSubmissionBody(),
+          payload: validSubmissionBody({ notes: 'Fresh pending live submission' }),
         });
         expect(submitRes.statusCode).toBe(200);
+        nudgeSpy.mockClear();
 
-        // Rotate sites.notificationEmail via Admin API before the outbox drains
+        const [pendingRow] = await handle.db
+          .select()
+          .from(notificationOutbox)
+          .where(eq(notificationOutbox.siteId, site.id));
+        expect(pendingRow).toBeDefined();
+        expect(pendingRow!.status).toBe('pending');
+        expect(pendingRow!.recipientEmail).toBe(oldOwnerEmail);
+
+        // 2. Retrying live row (attempts = 4, future 1-hour backoff), 3. Dead-letter row, 4. Sent row
+        async function insertSubmissionAndOutbox(opts: {
+          tag: string;
+          status: 'pending' | 'dead_letter' | 'sent';
+          attempts: number;
+          nextAttemptAt: Date;
+          lastError: string | null;
+          sentAt: Date | null;
+          providerMessageId: string | null;
+        }) {
+          const refId = generateReferenceId(site.referencePrefix, fixedNow);
+          const [sub] = await handle.db
+            .insert(submissions)
+            .values({
+              siteId: site.id,
+              formType: 'contact',
+              referenceId: refId,
+              modeAtCapture: 'live',
+              customerName: `Rotate Customer ${opts.tag}`,
+              customerContact: '+1-555-0142',
+              idempotencyKey: `idem-rotate-${opts.tag}-${suffix}`,
+              requestHash: crypto
+                .createHash('sha256')
+                .update(`rotate-${opts.tag}-${suffix}`)
+                .digest('hex'),
+              createdAt: fixedNow,
+            })
+            .returning();
+
+          const [outboxRow] = await handle.db
+            .insert(notificationOutbox)
+            .values({
+              siteId: site.id,
+              submissionId: sub!.id,
+              deliveryMode: 'live',
+              testRecipientId: null,
+              recipientEmail: oldOwnerEmail,
+              status: opts.status,
+              attempts: opts.attempts,
+              maxAttempts: DEFAULT_OUTBOX_MAX_ATTEMPTS,
+              nextAttemptAt: opts.nextAttemptAt,
+              lastError: opts.lastError,
+              sentAt: opts.sentAt,
+              providerMessageId: opts.providerMessageId,
+              createdAt: fixedNow,
+              updatedAt: fixedNow,
+              payload: { referenceId: refId, formType: 'contact', siteSlug: site.slug },
+            })
+            .returning();
+
+          return outboxRow!;
+        }
+
+        const retryingRow = await insertSubmissionAndOutbox({
+          tag: 'retrying',
+          status: 'pending',
+          attempts: 4,
+          nextAttemptAt: new Date(fixedNow.getTime() + 3_600_000),
+          lastError: 'Resend API temporary failure (HTTP 503).',
+          sentAt: null,
+          providerMessageId: null,
+        });
+        const deadLetterRow = await insertSubmissionAndOutbox({
+          tag: 'dlq',
+          status: 'dead_letter',
+          attempts: DEFAULT_OUTBOX_MAX_ATTEMPTS,
+          nextAttemptAt: fixedNow,
+          lastError: 'Resend API rejected request (HTTP 422: validation_error).',
+          sentAt: null,
+          providerMessageId: null,
+        });
+        const sentRow = await insertSubmissionAndOutbox({
+          tag: 'sent',
+          status: 'sent',
+          attempts: 1,
+          nextAttemptAt: fixedNow,
+          lastError: null,
+          sentAt: fixedNow,
+          providerMessageId: 're_already_delivered_old',
+        });
+
+        // Rotate sites.notificationEmail via Admin API
         const patchRes = await app.inject({
           method: 'PATCH',
           url: `/v1/admin/sites/${site.slug}`,
@@ -3486,33 +3593,684 @@ describe.skipIf(!TEST_DATABASE_URL)(
           },
         });
         expect(patchRes.statusCode).toBe(200);
+        expect(nudgeSpy).toHaveBeenCalledTimes(1);
 
-        const worker = trackWorker(
-          createOutboxWorker({
-            db: handle.db,
-            env: prodEnv,
-            resend,
-            logger: makeSilentLogger(),
-          }),
-        );
-
-        const summary = await worker.drainOnce();
-        expect(sendEmail).not.toHaveBeenCalled();
-        expect(summary.cancelled).toBe(1);
-        expect(summary.sent).toBe(0);
-
-        const outboxRows = await handle.db
+        // Inspect DB immediately after PATCH before draining
+        const afterPatchRows = await handle.db
           .select()
           .from(notificationOutbox)
           .where(eq(notificationOutbox.siteId, site.id));
-        expect(outboxRows).toHaveLength(1);
-        expect(outboxRows[0]?.status).toBe('cancelled');
-        expect(outboxRows[0]?.leasedUntil).toBeNull();
-        expect(outboxRows[0]?.sentAt).toBeNull();
-        expect(outboxRows[0]?.lastError).toMatch(/notification email/i);
-        expect(outboxRows[0]?.lastError).not.toContain(oldOwnerEmail);
-        expect(outboxRows[0]?.lastError).not.toContain(newOwnerEmail);
+        const byIdAfterPatch = new Map(afterPatchRows.map((r) => [r.id, r]));
+
+        const pendingAfterPatch = byIdAfterPatch.get(pendingRow!.id)!;
+        const retryingAfterPatch = byIdAfterPatch.get(retryingRow.id)!;
+        const dlqAfterPatch = byIdAfterPatch.get(deadLetterRow.id)!;
+        const sentAfterPatch = byIdAfterPatch.get(sentRow.id)!;
+
+        // Both pending and retrying rows were retargeted in-place with distinct fresh Resend keys
+        for (const row of [pendingAfterPatch, retryingAfterPatch]) {
+          expect(row.status).toBe('pending');
+          expect(row.recipientEmail).toBe(newOwnerEmail);
+          expect(row.attempts).toBe(0);
+          expect(row.lastError).toBeNull();
+          expect(row.nextAttemptAt.getTime()).toBeLessThanOrEqual(fixedNow.getTime());
+        }
+        const pendingKey = (pendingAfterPatch.payload as Record<string, unknown>)
+          .resendIdempotencyKey;
+        const retryingKey = (retryingAfterPatch.payload as Record<string, unknown>)
+          .resendIdempotencyKey;
+        expect(typeof pendingKey).toBe('string');
+        expect(typeof retryingKey).toBe('string');
+        expect(pendingKey).not.toBe(pendingRow!.id);
+        expect(retryingKey).not.toBe(retryingRow.id);
+        expect(pendingKey).not.toBe(retryingKey);
+
+        // Dead-letter row stays untouched (not silently auto-sent; forensic history preserved)
+        expect(dlqAfterPatch.status).toBe('dead_letter');
+        expect(dlqAfterPatch.recipientEmail).toBe(oldOwnerEmail);
+        expect(dlqAfterPatch.attempts).toBe(DEFAULT_OUTBOX_MAX_ATTEMPTS);
+        expect(dlqAfterPatch.lastError).toBe(
+          'Resend API rejected request (HTTP 422: validation_error).',
+        );
+
+        // Sent row stays untouched
+        expect(sentAfterPatch.status).toBe('sent');
+        expect(sentAfterPatch.recipientEmail).toBe(oldOwnerEmail);
+        expect(sentAfterPatch.providerMessageId).toBe('re_already_delivered_old');
+
+        // Drain worker: delivers BOTH pending and retrying rows immediately to newOwnerEmail
+        const summary = await worker.drainOnce();
+        expect(summary.sent).toBe(2);
+        expect(summary.cancelled).toBe(0);
+        expect(summary.deadLettered).toBe(0);
+        expect(sendEmail).toHaveBeenCalledTimes(2);
+        expect(sendEmail.mock.calls.every(([call]) => call.to === newOwnerEmail)).toBe(true);
+        expect(sendEmail.mock.calls.some(([call]) => call.to === oldOwnerEmail)).toBe(false);
+        expect(new Set(sendEmail.mock.calls.map(([call]) => call.idempotencyKey))).toEqual(
+          new Set([pendingKey, retryingKey]),
+        );
         expect(worker.hasPendingTimer()).toBe(false);
+
+        // Explicit admin retry recovers the dead-letter row directly to newOwnerEmail with a fresh key
+        nudgeSpy.mockClear();
+        const retryRes = await app.inject({
+          method: 'POST',
+          url: `/v1/admin/outbox/${deadLetterRow.id}/retry`,
+          headers: { authorization: `Bearer ${prodEnv.adminApiKey}` },
+        });
+        expect(retryRes.statusCode).toBe(200);
+        expect(nudgeSpy).toHaveBeenCalledTimes(1);
+
+        const dlqDrain = await worker.drainOnce();
+        expect(dlqDrain.sent).toBe(1);
+        expect(dlqDrain.cancelled).toBe(0);
+        expect(sendEmail).toHaveBeenCalledTimes(3);
+
+        const dlqCall = sendEmail.mock.calls[2]?.[0];
+        expect(dlqCall?.to).toBe(newOwnerEmail);
+        expect(dlqCall?.idempotencyKey).not.toBe(deadLetterRow.id);
+        expect(dlqCall?.idempotencyKey).not.toBe(pendingKey);
+        expect(dlqCall?.idempotencyKey).not.toBe(retryingKey);
+        expect(sendEmail.mock.calls.every(([call]) => call.to === newOwnerEmail)).toBe(true);
+        expect(worker.hasPendingTimer()).toBe(false);
+      });
+
+      it('retargets mismatched live rows inside outbox-worker (race/direct update, retry dedup, A->B->A oscillation, in-flight failure, and 23505 conflicts)', async () => {
+        const suffix = uniqueSuffix();
+        const origin = `https://worker-rot-${suffix}.example.test`;
+        const emailA = `owner-a-${suffix}@example.test`;
+        const emailB = `owner-b-${suffix}@example.test`;
+
+        let currentTime = new Date('2026-06-15T12:00:00.000Z');
+        const now = () => currentTime;
+
+        const { site } = await createSiteFixture({
+          slug: `worker-rot-${suffix}`,
+          name: 'Worker Retarget Edge Cases Site',
+          referencePrefix: makePrefix('W', suffix),
+          origin,
+          mode: 'live',
+          notificationEmail: emailA,
+          liveEnabledAt: currentTime,
+        });
+
+        const prodEnv = makeProdEnv({ SUBMISSION_DEDUP_WINDOW_MS: '0' });
+
+        async function seedLiveRow(tag: string, recipientEmail: string, attempts = 0) {
+          const refId = generateReferenceId(site.referencePrefix, currentTime);
+          const [sub] = await handle.db
+            .insert(submissions)
+            .values({
+              siteId: site.id,
+              formType: 'contact',
+              referenceId: refId,
+              modeAtCapture: 'live',
+              customerName: `Worker Edge ${tag}`,
+              customerContact: '+1-555-0166',
+              idempotencyKey: `idem-wrot-${tag}-${suffix}`,
+              requestHash: crypto
+                .createHash('sha256')
+                .update(`wrot-${tag}-${suffix}`)
+                .digest('hex'),
+              createdAt: currentTime,
+            })
+            .returning();
+
+          const [outboxRow] = await handle.db
+            .insert(notificationOutbox)
+            .values({
+              siteId: site.id,
+              submissionId: sub!.id,
+              deliveryMode: 'live',
+              testRecipientId: null,
+              recipientEmail,
+              status: 'pending',
+              attempts,
+              maxAttempts: DEFAULT_OUTBOX_MAX_ATTEMPTS,
+              nextAttemptAt: currentTime,
+              lastError: attempts > 0 ? 'Resend API temporary failure (HTTP 503).' : null,
+              createdAt: currentTime,
+              updatedAt: currentTime,
+              payload: { referenceId: refId, formType: 'contact', siteSlug: site.slug },
+            })
+            .returning();
+
+          return { sub: sub!, outboxRow: outboxRow! };
+        }
+
+        // Part A: Direct DB site email change (worker-side retargeting) + 503 retry reuses SAME fresh key
+        {
+          const { outboxRow } = await seedLiveRow('direct', emailA, 3);
+          await handle.db
+            .update(sites)
+            .set({ notificationEmail: emailB, updatedAt: currentTime })
+            .where(eq(sites.id, site.id));
+
+          const { client: resend, sendEmail } = makeResendMock();
+          sendEmail
+            .mockResolvedValueOnce({
+              ok: false,
+              retryable: true,
+              statusCode: 503,
+              error: 'Resend API temporary failure (HTTP 503).',
+            })
+            .mockResolvedValueOnce({
+              ok: true,
+              messageId: 're_worker_retarget_ok',
+            });
+
+          const worker = trackWorker(
+            createOutboxWorker({
+              db: handle.db,
+              env: prodEnv,
+              resend,
+              logger: makeSilentLogger(),
+              now,
+              random: () => 0.5,
+            }),
+          );
+
+          const drain1 = await worker.drainOnce();
+          expect(drain1.retried).toBe(1);
+          expect(drain1.cancelled).toBe(0);
+          expect(sendEmail).toHaveBeenCalledTimes(1);
+          const firstCall = sendEmail.mock.calls[0]![0];
+          expect(firstCall.to).toBe(emailB);
+          expect(firstCall.idempotencyKey).not.toBe(outboxRow.id);
+
+          const [afterFail] = await handle.db
+            .select()
+            .from(notificationOutbox)
+            .where(eq(notificationOutbox.id, outboxRow.id));
+          expect(afterFail?.status).toBe('pending');
+          expect(afterFail?.recipientEmail).toBe(emailB);
+          expect(afterFail?.attempts).toBe(1);
+
+          currentTime = new Date(afterFail!.nextAttemptAt.getTime());
+          const drain2 = await worker.drainOnce();
+          expect(drain2.sent).toBe(1);
+          expect(sendEmail).toHaveBeenCalledTimes(2);
+          const secondCall = sendEmail.mock.calls[1]![0];
+          expect(secondCall.to).toBe(emailB);
+          // Retrying the same retargeted recipient preserves the exact Resend Idempotency-Key
+          expect(secondCall.idempotencyKey).toBe(firstCall.idempotencyKey);
+          expect(worker.hasPendingTimer()).toBe(false);
+        }
+
+        // Part B: A -> B -> A oscillation produces distinct fresh keys with zero 23505 conflicts
+        {
+          await handle.db
+            .update(sites)
+            .set({ notificationEmail: emailA, updatedAt: currentTime })
+            .where(eq(sites.id, site.id));
+          const { outboxRow } = await seedLiveRow('osc', emailA, 0);
+
+          const { client: resend, sendEmail } = makeResendMock();
+          const worker = trackWorker(
+            createOutboxWorker({
+              db: handle.db,
+              env: prodEnv,
+              resend,
+              logger: makeSilentLogger(),
+              now,
+            }),
+          );
+          vi.spyOn(worker, 'nudge').mockImplementation(() => {});
+
+          const { app } = await mountApp({
+            env: prodEnv,
+            turnstile: makeTurnstileMock().verifier,
+            resend,
+            outboxWorker: worker,
+            now,
+          });
+
+          const patchB = await app.inject({
+            method: 'PATCH',
+            url: `/v1/admin/sites/${site.slug}`,
+            headers: {
+              authorization: `Bearer ${prodEnv.adminApiKey}`,
+              'content-type': 'application/json',
+            },
+            payload: { notificationEmail: emailB },
+          });
+          expect(patchB.statusCode).toBe(200);
+
+          const [atB] = await handle.db
+            .select()
+            .from(notificationOutbox)
+            .where(eq(notificationOutbox.id, outboxRow.id));
+          const keyAtB = (atB!.payload as Record<string, unknown>).resendIdempotencyKey;
+          expect(atB?.recipientEmail).toBe(emailB);
+          expect(typeof keyAtB).toBe('string');
+          expect(keyAtB).not.toBe(outboxRow.id);
+
+          const patchBackA = await app.inject({
+            method: 'PATCH',
+            url: `/v1/admin/sites/${site.slug}`,
+            headers: {
+              authorization: `Bearer ${prodEnv.adminApiKey}`,
+              'content-type': 'application/json',
+            },
+            payload: { notificationEmail: emailA },
+          });
+          expect(patchBackA.statusCode).toBe(200);
+
+          const drain = await worker.drainOnce();
+          expect(drain.sent).toBe(1);
+          expect(sendEmail).toHaveBeenCalledTimes(1);
+          const oscCall = sendEmail.mock.calls[0]![0];
+          expect(oscCall.to).toBe(emailA);
+          expect(oscCall.idempotencyKey).not.toBe(outboxRow.id);
+          expect(oscCall.idempotencyKey).not.toBe(keyAtB);
+          expect(worker.hasPendingTimer()).toBe(false);
+        }
+
+        // Part C: PATCH serializes with in-flight processing sends via `sites FOR SHARE`
+        // so an email to old emailA can NEVER be initiated or delivered after PATCH returns 200.
+        {
+          // Subcase C1: In-flight send to A succeeds -> PATCH waits until send commits, then rotates to B
+          await handle.db
+            .update(sites)
+            .set({ notificationEmail: emailA, updatedAt: currentTime })
+            .where(eq(sites.id, site.id));
+          const { outboxRow: rowOk } = await seedLiveRow('inflight-ok', emailA, 0);
+
+          let markOkStarted!: () => void;
+          const okStarted = new Promise<void>((resolve) => {
+            markOkStarted = resolve;
+          });
+          let releaseOkSend!: (result: ResendSendResult) => void;
+          const okSendGate = new Promise<ResendSendResult>((resolve) => {
+            releaseOkSend = resolve;
+          });
+
+          const { client: resendOk, sendEmail: sendEmailOk } = makeResendMock(async () => {
+            markOkStarted();
+            return okSendGate;
+          });
+          const workerOk = trackWorker(
+            createOutboxWorker({
+              db: handle.db,
+              env: prodEnv,
+              resend: resendOk,
+              logger: makeSilentLogger(),
+              now,
+            }),
+          );
+          const nudgeSpyOk = vi.spyOn(workerOk, 'nudge').mockImplementation(() => {});
+          const { app: appOk } = await mountApp({
+            env: prodEnv,
+            turnstile: makeTurnstileMock().verifier,
+            resend: resendOk,
+            outboxWorker: workerOk,
+            now,
+          });
+
+          const drainOkPromise = workerOk.drainOnce();
+          await okStarted;
+
+          let patchOkCompleted = false;
+          const patchOkPromise = appOk
+            .inject({
+              method: 'PATCH',
+              url: `/v1/admin/sites/${site.slug}`,
+              headers: {
+                authorization: `Bearer ${prodEnv.adminApiKey}`,
+                'content-type': 'application/json',
+              },
+              payload: { notificationEmail: emailB },
+            })
+            .then((res) => {
+              patchOkCompleted = true;
+              return res;
+            });
+
+          // PATCH must block on `sites FOR UPDATE` while worker holds `sites FOR SHARE`
+          await new Promise((resolve) => setTimeout(resolve, 60));
+          expect(patchOkCompleted).toBe(false);
+
+          releaseOkSend({ ok: true, messageId: 're_inflight_before_patch' });
+          const [summaryOk, patchOkRes] = await Promise.all([drainOkPromise, patchOkPromise]);
+          expect(patchOkRes.statusCode).toBe(200);
+          expect(summaryOk.sent).toBe(1);
+          expect(nudgeSpyOk).not.toHaveBeenCalled();
+          expect(sendEmailOk).toHaveBeenCalledTimes(1);
+          expect(sendEmailOk.mock.calls[0]![0].to).toBe(emailA);
+
+          const [persistedOk] = await handle.db
+            .select()
+            .from(notificationOutbox)
+            .where(eq(notificationOutbox.id, rowOk.id));
+          expect(persistedOk?.status).toBe('sent');
+          expect(persistedOk?.recipientEmail).toBe(emailA);
+          expect(workerOk.hasPendingTimer()).toBe(false);
+
+          // Subcase C2: In-flight send to A fails retryably (503) -> worker commits pending,
+          // waiting PATCH immediately unblocks, retargets the pending row to B, and nudges worker.
+          await handle.db
+            .update(sites)
+            .set({ notificationEmail: emailA, updatedAt: currentTime })
+            .where(eq(sites.id, site.id));
+          const { outboxRow: row503 } = await seedLiveRow('inflight-503', emailA, 0);
+
+          let mark503Started!: () => void;
+          const started503 = new Promise<void>((resolve) => {
+            mark503Started = resolve;
+          });
+          let release503Send!: (result: ResendSendResult) => void;
+          const gate503 = new Promise<ResendSendResult>((resolve) => {
+            release503Send = resolve;
+          });
+
+          let call503Idx = 0;
+          const { client: resend503, sendEmail: sendEmail503 } = makeResendMock(async () => {
+            call503Idx += 1;
+            if (call503Idx === 1) {
+              mark503Started();
+              return gate503;
+            }
+            return { ok: true, messageId: 're_inflight_503_retargeted' };
+          });
+          const worker503 = trackWorker(
+            createOutboxWorker({
+              db: handle.db,
+              env: prodEnv,
+              resend: resend503,
+              logger: makeSilentLogger(),
+              now,
+            }),
+          );
+          const nudgeSpy503 = vi.spyOn(worker503, 'nudge').mockImplementation(() => {});
+          const { app: app503 } = await mountApp({
+            env: prodEnv,
+            turnstile: makeTurnstileMock().verifier,
+            resend: resend503,
+            outboxWorker: worker503,
+            now,
+          });
+
+          const drain503Promise = worker503.drainOnce();
+          await started503;
+
+          let patch503Completed = false;
+          const patch503Promise = app503
+            .inject({
+              method: 'PATCH',
+              url: `/v1/admin/sites/${site.slug}`,
+              headers: {
+                authorization: `Bearer ${prodEnv.adminApiKey}`,
+                'content-type': 'application/json',
+              },
+              payload: { notificationEmail: emailB },
+            })
+            .then((res) => {
+              patch503Completed = true;
+              return res;
+            });
+
+          await new Promise((resolve) => setTimeout(resolve, 60));
+          expect(patch503Completed).toBe(false);
+
+          release503Send({
+            ok: false,
+            retryable: true,
+            statusCode: 503,
+            error: 'Resend API temporary failure (HTTP 503).',
+          });
+
+          const [summary503First, patch503Res] = await Promise.all([
+            drain503Promise,
+            patch503Promise,
+          ]);
+          expect(summary503First.retried).toBe(1);
+          expect(patch503Res.statusCode).toBe(200);
+          expect(nudgeSpy503).toHaveBeenCalledTimes(1);
+
+          // Row was immediately retargeted by PATCH with attempts=0 & nextAttemptAt=now
+          const [after503Patch] = await handle.db
+            .select()
+            .from(notificationOutbox)
+            .where(eq(notificationOutbox.id, row503.id));
+          expect(after503Patch?.status).toBe('pending');
+          expect(after503Patch?.recipientEmail).toBe(emailB);
+          expect(after503Patch?.attempts).toBe(0);
+
+          const summary503Second = await worker503.drainOnce();
+          expect(summary503Second.sent).toBe(1);
+          expect(sendEmail503).toHaveBeenCalledTimes(2);
+          expect(sendEmail503.mock.calls[0]![0].to).toBe(emailA);
+          expect(sendEmail503.mock.calls[1]![0].to).toBe(emailB);
+          expect(sendEmail503.mock.calls[1]![0].idempotencyKey).not.toBe(row503.id);
+          expect(worker503.hasPendingTimer()).toBe(false);
+
+          // Subcase C3: In-flight send to A fails non-retryably (422) -> commits dead_letter,
+          // waiting PATCH completes, and admin retry recovers directly to emailB.
+          await handle.db
+            .update(sites)
+            .set({ notificationEmail: emailA, updatedAt: currentTime })
+            .where(eq(sites.id, site.id));
+          const { outboxRow: row422 } = await seedLiveRow('inflight-422', emailA, 0);
+
+          let mark422Started!: () => void;
+          const started422 = new Promise<void>((resolve) => {
+            mark422Started = resolve;
+          });
+          let release422Send!: (result: ResendSendResult) => void;
+          const gate422 = new Promise<ResendSendResult>((resolve) => {
+            release422Send = resolve;
+          });
+
+          let call422Idx = 0;
+          const { client: resend422, sendEmail: sendEmail422 } = makeResendMock(async () => {
+            call422Idx += 1;
+            if (call422Idx === 1) {
+              mark422Started();
+              return gate422;
+            }
+            return { ok: true, messageId: 're_inflight_422_recovered' };
+          });
+          const worker422 = trackWorker(
+            createOutboxWorker({
+              db: handle.db,
+              env: prodEnv,
+              resend: resend422,
+              logger: makeSilentLogger(),
+              now,
+            }),
+          );
+          vi.spyOn(worker422, 'nudge').mockImplementation(() => {});
+          const { app: app422 } = await mountApp({
+            env: prodEnv,
+            turnstile: makeTurnstileMock().verifier,
+            resend: resend422,
+            outboxWorker: worker422,
+            now,
+          });
+
+          const drain422Promise = worker422.drainOnce();
+          await started422;
+
+          let patch422Completed = false;
+          const patch422Promise = app422
+            .inject({
+              method: 'PATCH',
+              url: `/v1/admin/sites/${site.slug}`,
+              headers: {
+                authorization: `Bearer ${prodEnv.adminApiKey}`,
+                'content-type': 'application/json',
+              },
+              payload: { notificationEmail: emailB },
+            })
+            .then((res) => {
+              patch422Completed = true;
+              return res;
+            });
+
+          await new Promise((resolve) => setTimeout(resolve, 60));
+          expect(patch422Completed).toBe(false);
+
+          release422Send({
+            ok: false,
+            retryable: false,
+            statusCode: 422,
+            error: 'Resend API rejected request (HTTP 422: validation_error).',
+          });
+
+          const [summary422First, patch422Res] = await Promise.all([
+            drain422Promise,
+            patch422Promise,
+          ]);
+          expect(summary422First.deadLettered).toBe(1);
+          expect(patch422Res.statusCode).toBe(200);
+
+          const retry422Res = await app422.inject({
+            method: 'POST',
+            url: `/v1/admin/outbox/${row422.id}/retry`,
+            headers: { authorization: `Bearer ${prodEnv.adminApiKey}` },
+          });
+          expect(retry422Res.statusCode).toBe(200);
+
+          const summary422Second = await worker422.drainOnce();
+          expect(summary422Second.sent).toBe(1);
+          expect(sendEmail422).toHaveBeenCalledTimes(2);
+          expect(sendEmail422.mock.calls[0]![0].to).toBe(emailA);
+          expect(sendEmail422.mock.calls[1]![0].to).toBe(emailB);
+          expect(sendEmail422.mock.calls[1]![0].idempotencyKey).not.toBe(row422.id);
+          expect(worker422.hasPendingTimer()).toBe(false);
+        }
+
+        // Part D: Defensive conflict handling in PATCH + worker (existing sent vs existing cancelled)
+        {
+          await handle.db
+            .update(sites)
+            .set({ notificationEmail: emailA, updatedAt: currentTime })
+            .where(eq(sites.id, site.id));
+
+          // Case D1: submission already has a 'sent' row for emailB -> redundant emailA row is superseded (cancelled)
+          const { sub: subSuperseded, outboxRow: redundantRow } = await seedLiveRow(
+            'dup-sent',
+            emailA,
+            0,
+          );
+          await handle.db.insert(notificationOutbox).values({
+            siteId: site.id,
+            submissionId: subSuperseded.id,
+            deliveryMode: 'live',
+            testRecipientId: null,
+            recipientEmail: emailB,
+            status: 'sent',
+            attempts: 1,
+            maxAttempts: DEFAULT_OUTBOX_MAX_ATTEMPTS,
+            sentAt: currentTime,
+            providerMessageId: 're_existing_target',
+            payload: { referenceId: subSuperseded.referenceId },
+          });
+
+          // Case D2: submission has a future-backoff pending row for emailA AND a 'cancelled' row
+          // for emailB -> PATCH wakes the blocked row immediately & nudges worker, then worker
+          // atomically supersedes emailA row, reactivates the cancelled emailB row with a fresh
+          // Resend key, and delivers to emailB in the same drain.
+          const { sub: subReactivated, outboxRow: staleRow } = await seedLiveRow(
+            'dup-cancelled',
+            emailA,
+            3,
+          );
+          await handle.db
+            .update(notificationOutbox)
+            .set({ nextAttemptAt: new Date(currentTime.getTime() + 3_600_000) })
+            .where(eq(notificationOutbox.id, staleRow.id));
+          const [cancelledTargetRow] = await handle.db
+            .insert(notificationOutbox)
+            .values({
+              siteId: site.id,
+              submissionId: subReactivated.id,
+              deliveryMode: 'live',
+              testRecipientId: null,
+              recipientEmail: emailB,
+              status: 'cancelled',
+              attempts: 0,
+              maxAttempts: DEFAULT_OUTBOX_MAX_ATTEMPTS,
+              lastError: 'Previously cancelled.',
+              payload: { referenceId: subReactivated.referenceId },
+            })
+            .returning();
+
+          const { client: resend, sendEmail } = makeResendMock(async () => ({
+            ok: true,
+            messageId: 're_reactivated_target',
+          }));
+          const worker = trackWorker(
+            createOutboxWorker({
+              db: handle.db,
+              env: prodEnv,
+              resend,
+              logger: makeSilentLogger(),
+              now,
+            }),
+          );
+          const nudgeSpy = vi.spyOn(worker, 'nudge').mockImplementation(() => {});
+          const { app: appDup } = await mountApp({
+            env: prodEnv,
+            turnstile: makeTurnstileMock().verifier,
+            resend,
+            outboxWorker: worker,
+            now,
+          });
+
+          const patchDupRes = await appDup.inject({
+            method: 'PATCH',
+            url: `/v1/admin/sites/${site.slug}`,
+            headers: {
+              authorization: `Bearer ${prodEnv.adminApiKey}`,
+              'content-type': 'application/json',
+            },
+            payload: { notificationEmail: emailB },
+          });
+          expect(patchDupRes.statusCode).toBe(200);
+          expect(nudgeSpy).toHaveBeenCalledTimes(1);
+
+          const [wokenStale] = await handle.db
+            .select()
+            .from(notificationOutbox)
+            .where(eq(notificationOutbox.id, staleRow.id));
+          expect(wokenStale?.status).toBe('pending');
+          expect(wokenStale?.nextAttemptAt.getTime()).toBeLessThanOrEqual(currentTime.getTime());
+
+          const summary = await worker.drainOnce();
+          expect(summary.cancelled).toBe(2);
+          expect(summary.sent).toBe(1);
+          expect(summary.deadLettered).toBe(0);
+          expect(sendEmail).toHaveBeenCalledTimes(1);
+          expect(sendEmail.mock.calls[0]![0].to).toBe(emailB);
+          expect(sendEmail.mock.calls[0]![0].idempotencyKey).not.toBe(staleRow.id);
+          expect(sendEmail.mock.calls[0]![0].idempotencyKey).not.toBe(cancelledTargetRow!.id);
+
+          const [afterRedundant] = await handle.db
+            .select()
+            .from(notificationOutbox)
+            .where(eq(notificationOutbox.id, redundantRow.id));
+          expect(afterRedundant?.status).toBe('cancelled');
+          expect(afterRedundant?.lastError).not.toContain(emailA);
+          expect(afterRedundant?.lastError).not.toContain(emailB);
+
+          const [afterStale] = await handle.db
+            .select()
+            .from(notificationOutbox)
+            .where(eq(notificationOutbox.id, staleRow.id));
+          expect(afterStale?.status).toBe('cancelled');
+          expect(afterStale?.lastError).not.toContain(emailA);
+          expect(afterStale?.lastError).not.toContain(emailB);
+
+          const [afterReactivated] = await handle.db
+            .select()
+            .from(notificationOutbox)
+            .where(eq(notificationOutbox.id, cancelledTargetRow!.id));
+          expect(afterReactivated?.status).toBe('sent');
+          expect(afterReactivated?.recipientEmail).toBe(emailB);
+          expect(afterReactivated?.providerMessageId).toBe('re_reactivated_target');
+          expect(worker.hasPendingTimer()).toBe(false);
+        }
       });
 
       it('survives a multi-hour Resend outage with default 10-attempt backoff and only dead-letters after spanning > 4.5 hours', async () => {
